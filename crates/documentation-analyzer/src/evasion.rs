@@ -223,6 +223,42 @@ pub fn check_against_trusted(
                         "sectionOrder changed".to_string(),
                     ));
                 }
+                // paths: removed patterns narrow the match set, letting
+                // previously classified files fall out of this type (onto
+                // DOC010 or a weaker first-match type). Added patterns only
+                // widen coverage and stay silent.
+                for p in &tdt.paths {
+                    if !cdt.paths.contains(p) {
+                        diagnostics.push(mk_relax(
+                            "DOC202",
+                            &tdt.name,
+                            format!("paths pattern '{p}' was removed from documentType"),
+                        ));
+                    }
+                }
+                // sectionAliases: added aliases/canonicals widen what
+                // satisfies a required section (DOC002 bypass). Removals
+                // narrow acceptance and stay silent.
+                for (canon, aliases) in &cdt.section_aliases {
+                    match tdt.section_aliases.get(canon) {
+                        None => diagnostics.push(mk_relax(
+                            "DOC202",
+                            &tdt.name,
+                            format!("sectionAliases gained canonical '{canon}'"),
+                        )),
+                        Some(old) => {
+                            for a in aliases {
+                                if !old.contains(a) {
+                                    diagnostics.push(mk_relax(
+                                        "DOC202",
+                                        &tdt.name,
+                                        format!("sectionAliases gained alias '{a}' for '{canon}'"),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 // exclude: added exclusions shrink the verified set (DOC203).
                 for e in &cdt.exclude {
                     if !tdt.exclude.contains(e) {
@@ -249,6 +285,47 @@ pub fn check_against_trusted(
                     }
                 }
             }
+        }
+    }
+    // Added documentTypes: a new type can re-route first-match
+    // classification to weaker rules or swallow DOC010 errors, so every
+    // addition needs Owner approval (symmetric with DOC201 removals).
+    for cdt in &candidate.document_types {
+        if !trusted.document_types.iter().any(|t| t.name == cdt.name) {
+            diagnostics.push(mk_relax(
+                "DOC202",
+                &cdt.name,
+                format!("documentType '{}' was added to the contract", cdt.name),
+            ));
+        }
+    }
+    // Order: classification is first-match-wins, so reordering surviving
+    // types can re-route files to weaker rules. Pure appends of new types
+    // keep the surviving order and stay silent here (the addition above
+    // already flags them).
+    {
+        let t_order: Vec<&str> = trusted
+            .document_types
+            .iter()
+            .filter(|t| candidate.document_type(&t.name).is_some())
+            .map(|t| t.name.as_str())
+            .collect();
+        let c_order: Vec<&str> = candidate
+            .document_types
+            .iter()
+            .filter(|c| trusted.document_type(&c.name).is_some())
+            .map(|c| c.name.as_str())
+            .collect();
+        if t_order != c_order {
+            diagnostics.push(mk_relax(
+                "DOC202",
+                "documentTypes",
+                format!(
+                    "documentType order changed: {} -> {}",
+                    t_order.join(", "),
+                    c_order.join(", ")
+                ),
+            ));
         }
     }
     // DOC202: removed changeRequirements (obligation dropped) and per-rule
@@ -291,15 +368,19 @@ pub fn check_against_trusted(
                         ),
                     ));
                 }
-                // Dropping the required documentType in favor of raw paths
-                // (or shrinking the required paths) weakens the obligation.
-                if req.require.document_type.is_some() && c.require.document_type.is_none() {
+                // Any change of the required documentType (drop, swap to a
+                // weaker-but-existing type, or untyped-to-typed) changes the
+                // satisfying file set; strictness cannot be compared locally
+                // so every change flags (fail-closed, Owner approves).
+                if req.require.document_type != c.require.document_type {
                     diagnostics.push(mk_relax(
                         "DOC202",
                         &req.id,
                         format!(
-                            "changeRequirement '{}' no longer requires a document type",
-                            req.id
+                            "changeRequirement '{}' required documentType changed: {} -> {}",
+                            req.id,
+                            req.require.document_type.as_deref().unwrap_or("(paths)"),
+                            c.require.document_type.as_deref().unwrap_or("(paths)")
                         ),
                     ));
                 }
@@ -376,16 +457,27 @@ pub fn check_against_trusted(
                     ));
                 }
             }
-            if let (Some(t), Some(c)) = (&t.allowed_document_types, &c.allowed_document_types) {
-                for a in c {
-                    if !t.contains(a) {
-                        diagnostics.push(mk_relax(
-                            "DOC202",
-                            "overDocumentation",
-                            format!("allowedDocumentTypes gained '{a}'"),
-                        ));
+            // allowedDocumentTypes: additions widen what passes, and
+            // Some -> None drops the allowlist entirely (any type passes).
+            // Removals narrow the allowed set and stay silent.
+            match (&t.allowed_document_types, &c.allowed_document_types) {
+                (Some(_), None) => diagnostics.push(mk_relax(
+                    "DOC202",
+                    "overDocumentation",
+                    "allowedDocumentTypes was removed (any document type now passes)".to_string(),
+                )),
+                (Some(t), Some(c)) => {
+                    for a in c {
+                        if !t.contains(a) {
+                            diagnostics.push(mk_relax(
+                                "DOC202",
+                                "overDocumentation",
+                                format!("allowedDocumentTypes gained '{a}'"),
+                            ));
+                        }
                     }
                 }
+                (None, _) => {}
             }
         }
         (None, _) => {}
@@ -868,6 +960,208 @@ mod tests {
                 .unwrap_or("")
                 .contains("statusTransitions was removed")),
             "map removal must flag, got: {diags2:?}"
+        );
+    }
+
+    #[test]
+    fn narrowed_paths_pattern_is_doc202() {
+        let (t, c) = contracts(
+            adr_type("adr", |dt| {
+                dt["paths"] = json!(["docs/*.md"]);
+            }),
+            adr_type("adr", |dt| {
+                dt["paths"] = json!(["docs/ok-*.md"]);
+            }),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags)
+                .iter()
+                .any(|d| d.actual.as_deref().unwrap_or("").contains("docs/*.md")),
+            "removed paths pattern must flag, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn widened_paths_pattern_is_silent() {
+        let (t, c) = contracts(
+            adr_type("adr", |dt| {
+                dt["paths"] = json!(["docs/*.md"]);
+            }),
+            adr_type("adr", |dt| {
+                dt["paths"] = json!(["docs/*.md", "extra/*.md"]);
+            }),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            diags.is_empty(),
+            "widening coverage is a tightening, must stay silent, got: {diags:?}"
+        );
+    }
+
+    fn ordered_contract(names: &[&str]) -> Contract {
+        let dts: Vec<serde_json::Value> = names
+            .iter()
+            .map(|n| {
+                json!({
+                    "name": n,
+                    "paths": [format!("docs/{n}/*.md")],
+                })
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "documentTypes": dts,
+            "changeRequirements": [],
+            "protected": {"paths": []}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn document_type_order_change_is_doc202() {
+        let (t, c) = (
+            ordered_contract(&["strict", "loose"]),
+            ordered_contract(&["loose", "strict"]),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags)
+                .iter()
+                .any(|d| d.actual.as_deref().unwrap_or("").contains("order")),
+            "reordered types must flag (first-match re-routing), got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn added_document_type_is_doc202() {
+        let (t, c) = (
+            ordered_contract(&["guide"]),
+            ordered_contract(&["guide", "extra"]),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags).iter().any(|d| d
+                .actual
+                .as_deref()
+                .unwrap_or("")
+                .contains("'extra' was added")),
+            "added documentType must flag, got: {diags:?}"
+        );
+        // Pure append preserves the relative order of surviving types.
+        assert!(
+            !doc202s(&diags)
+                .iter()
+                .any(|d| d.actual.as_deref().unwrap_or("").contains("order")),
+            "pure append must not also flag order, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn require_document_type_swap_is_doc202() {
+        let mk = |require: serde_json::Value| {
+            serde_json::from_value::<Contract>(json!({
+                "schemaVersion": 1,
+                "documentTypes": [
+                    {"name": "strict", "paths": ["docs/strict/*.md"]},
+                    {"name": "weak", "paths": ["docs/*.md"]}
+                ],
+                "changeRequirements": [{
+                    "id": "cr",
+                    "when": {"paths": ["src/*.rs"]},
+                    "require": require
+                }],
+                "protected": {"paths": []}
+            }))
+            .unwrap()
+        };
+        // Swap to a weaker-but-existing type: silent today, must flag.
+        let (t, c) = (
+            mk(json!({"documentType": "strict", "change": "added-or-modified"})),
+            mk(json!({"documentType": "weak", "change": "added-or-modified"})),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags).iter().any(|d| d
+                .actual
+                .as_deref()
+                .unwrap_or("")
+                .contains("documentType")),
+            "documentType swap must flag, got: {diags:?}"
+        );
+        // Untyped paths obligation gaining a type also changes the satisfied set.
+        let (t2, c2) = (
+            mk(json!({"paths": ["docs/*.md"], "change": "added-or-modified"})),
+            mk(json!({"documentType": "weak", "change": "added-or-modified"})),
+        );
+        let mut diags2 = Vec::new();
+        check_against_trusted(Path::new("."), &t2, &c2, &[], &mut diags2);
+        assert!(
+            doc202s(&diags2).iter().any(|d| d
+                .actual
+                .as_deref()
+                .unwrap_or("")
+                .contains("documentType")),
+            "None -> Some documentType must flag, got: {diags2:?}"
+        );
+    }
+
+    #[test]
+    fn allowed_document_types_removal_is_doc202() {
+        let mk = |allowed: serde_json::Value| {
+            serde_json::from_value::<Contract>(json!({
+                "schemaVersion": 1,
+                "documentTypes": [{"name": "guide", "paths": ["docs/*.md"]}],
+                "changeRequirements": [],
+                "protected": {"paths": []},
+                "overDocumentation": {"allowedDocumentTypes": allowed}
+            }))
+            .unwrap()
+        };
+        let (t, c) = (mk(json!(["guide"])), mk(json!(null)));
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags).iter().any(|d| d
+                .actual
+                .as_deref()
+                .unwrap_or("")
+                .contains("allowedDocumentTypes was removed")),
+            "Some -> None allowlist must flag, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn section_alias_addition_is_doc202() {
+        let (t, c) = contracts(
+            adr_type("adr", |dt| {
+                dt["sectionAliases"] = json!({"Context": ["Ctx"]});
+            }),
+            adr_type("adr", |dt| {
+                dt["sectionAliases"] = json!({"Context": ["Ctx", "Background"]});
+            }),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags).iter().any(|d| d
+                .actual
+                .as_deref()
+                .unwrap_or("")
+                .contains("Background")),
+            "added alias must flag, got: {diags:?}"
+        );
+        // Removing an alias narrows acceptance (tightening): silent.
+        let mut diags2 = Vec::new();
+        check_against_trusted(Path::new("."), &c, &t, &[], &mut diags2);
+        assert!(
+            diags2.is_empty(),
+            "alias removal is a tightening, must stay silent, got: {diags2:?}"
         );
     }
 
