@@ -24,7 +24,11 @@ jobs:
       - run: cargo build --workspace --release
 
   compat:
+    # Never cancel sibling OS jobs when one fails: every platform's
+    # signal is required (a Windows-only path bug once hid behind
+    # fail-fast cancellation of the macOS job).
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}

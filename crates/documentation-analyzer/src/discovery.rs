@@ -423,15 +423,24 @@ mod tests {
         } else {
             assert_eq!(rel, "docs/a\\b.md", "backslash must not be rewritten");
         }
-        // End-to-end: the file keeps one path segment, so docs/*.md (which
-        // requires no nested separator) does not match and no phantom
-        // nested path appears.
+        // End-to-end: on unix the file keeps one path segment, so
+        // docs/*.md (which requires no nested separator) does not match
+        // and no phantom nested path appears. On Windows a backslash IS a
+        // separator, so the same name is genuinely nested docs/a/b.md.
         let (_dir, result, _) = analyze_docs(&[("docs/a\\b.md", b"# T\n")]);
-        assert!(
-            !result.documents.iter().any(|d| d.rel == "docs/a/b.md"),
-            "backslash file must not be re-pathed: {:?}",
-            result.documents.iter().map(|d| &d.rel).collect::<Vec<_>>()
-        );
+        let rels: Vec<&str> = result.documents.iter().map(|d| d.rel.as_str()).collect();
+        if cfg!(windows) {
+            assert_eq!(
+                rels,
+                vec!["docs/a/b.md"],
+                "backslash is a separator on Windows: {rels:?}"
+            );
+        } else {
+            assert!(
+                !rels.contains(&"docs/a/b.md"),
+                "backslash file must not be re-pathed: {rels:?}"
+            );
+        }
     }
 
     // H5(f): symlinks are never followed or classified.
