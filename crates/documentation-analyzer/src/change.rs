@@ -342,6 +342,15 @@ mod tests {
             .unwrap_or(false)
     }
 
+    /// Required-environment gate: missing git is a test FAILURE, never a
+    /// silent pass.
+    fn require_git() {
+        assert!(
+            git_available(),
+            "git is required for this test but was not found in PATH"
+        );
+    }
+
     fn git_run(root: &Path, args: &[&str]) -> bool {
         std::process::Command::new("git")
             .arg("-C")
@@ -370,9 +379,7 @@ mod tests {
 
     #[test]
     fn whitespace_only_edit_emits_doc102_error() {
-        if !git_available() {
-            return;
-        }
+        require_git();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         assert!(git_run(&root, &["init", "-q"]));
@@ -421,9 +428,7 @@ mod tests {
 
     #[test]
     fn substantive_edit_emits_no_whitespace_warning() {
-        if !git_available() {
-            return;
-        }
+        require_git();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         assert!(git_run(&root, &["init", "-q"]));
@@ -472,9 +477,7 @@ mod tests {
 
     #[test]
     fn pinned_base_sha_matches_revision_name_for_whitespace_check() {
-        if !git_available() {
-            return;
-        }
+        require_git();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         assert!(git_run(&root, &["init", "-q"]));

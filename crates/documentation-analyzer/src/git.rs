@@ -300,6 +300,15 @@ mod tests {
             .unwrap_or(false)
     }
 
+    /// Required-environment gate: missing git is a test FAILURE, never a
+    /// silent pass (a test that cannot run must not count as green).
+    fn require_git() {
+        assert!(
+            git_available(),
+            "git is required for this test but was not found in PATH"
+        );
+    }
+
     fn git_run(root: &Path, args: &[&str]) -> bool {
         Command::new("git")
             .arg("-C")
@@ -374,24 +383,16 @@ mod tests {
 
     #[test]
     fn unknown_base_fails_closed() {
-        if !git_available() {
-            return;
-        }
-        let Some((_dir, root)) = init_repo_with_commit() else {
-            return;
-        };
+        require_git();
+        let (_dir, root) = init_repo_with_commit().expect("test git repo setup must succeed");
         let err = compute_changes(&root, Some("nonexistent-base-xyz"), None).unwrap_err();
         assert!(matches!(err, GitError::UnknownBase(_)));
     }
 
     #[test]
     fn untracked_files_are_reported_as_added() {
-        if !git_available() {
-            return;
-        }
-        let Some((_dir, root)) = init_repo_with_commit() else {
-            return;
-        };
+        require_git();
+        let (_dir, root) = init_repo_with_commit().expect("test git repo setup must succeed");
         std::fs::write(root.join("docs/new.md"), "# New\n").unwrap();
         let changes = compute_changes(&root, Some("HEAD"), None).unwrap();
         let hit = changes
@@ -403,12 +404,8 @@ mod tests {
 
     #[test]
     fn commit_to_commit_diff_excludes_untracked() {
-        if !git_available() {
-            return;
-        }
-        let Some((_dir, root)) = init_repo_with_commit() else {
-            return;
-        };
+        require_git();
+        let (_dir, root) = init_repo_with_commit().expect("test git repo setup must succeed");
         // Second commit so HEAD~1 -> HEAD is a valid commit range.
         std::fs::write(root.join("src/app.rs"), "fn main() { println!(1); }\n").unwrap();
         assert!(git_run(&root, &["add", "."]));
@@ -435,12 +432,8 @@ mod tests {
 
     #[test]
     fn head_matching_worktree_head_succeeds() {
-        if !git_available() {
-            return;
-        }
-        let Some((_dir, root)) = init_repo_with_commit() else {
-            return;
-        };
+        require_git();
+        let (_dir, root) = init_repo_with_commit().expect("test git repo setup must succeed");
         std::fs::write(root.join("src/app.rs"), "fn main() { println!(2); }\n").unwrap();
         assert!(commit_all(&root, "second"));
         let head_sha = git_stdout(&root, &["rev-parse", "HEAD"]).unwrap();
@@ -453,12 +446,8 @@ mod tests {
 
     #[test]
     fn head_mismatching_worktree_head_fails_closed() {
-        if !git_available() {
-            return;
-        }
-        let Some((_dir, root)) = init_repo_with_commit() else {
-            return;
-        };
+        require_git();
+        let (_dir, root) = init_repo_with_commit().expect("test git repo setup must succeed");
         // Worktree sits at the second commit; asking for the first commit as
         // --head names a different snapshot than the worktree files.
         std::fs::write(root.join("src/app.rs"), "fn main() { println!(2); }\n").unwrap();
@@ -481,12 +470,8 @@ mod tests {
 
     #[test]
     fn head_flag_like_is_rejected() {
-        if !git_available() {
-            return;
-        }
-        let Some((_dir, root)) = init_repo_with_commit() else {
-            return;
-        };
+        require_git();
+        let (_dir, root) = init_repo_with_commit().expect("test git repo setup must succeed");
         let err = compute_changes(&root, Some("HEAD"), Some("--help")).unwrap_err();
         assert!(matches!(err, GitError::UnknownBase(_)));
     }
@@ -514,12 +499,8 @@ mod tests {
 
     #[test]
     fn worktree_matrix_staged_unstaged_untracked_deleted() {
-        if !git_available() {
-            return;
-        }
-        let Some((_dir, root)) = init_repo_with_commit() else {
-            return;
-        };
+        require_git();
+        let (_dir, root) = init_repo_with_commit().expect("test git repo setup must succeed");
         // Staged modification.
         std::fs::write(root.join("src/app.rs"), "fn main() { staged }\n").unwrap();
         assert!(git_run(&root, &["add", "src/app.rs"]));
@@ -556,12 +537,8 @@ mod tests {
 
     #[test]
     fn unstaged_deletion_is_reported_as_deleted() {
-        if !git_available() {
-            return;
-        }
-        let Some((_dir, root)) = init_repo_with_commit() else {
-            return;
-        };
+        require_git();
+        let (_dir, root) = init_repo_with_commit().expect("test git repo setup must succeed");
         std::fs::remove_file(root.join("docs/guide.md")).unwrap();
         let changes = compute_changes(&root, Some("HEAD"), None).unwrap();
         let del = changes
@@ -573,12 +550,8 @@ mod tests {
 
     #[test]
     fn rename_under_no_renames_is_added_plus_deleted() {
-        if !git_available() {
-            return;
-        }
-        let Some((_dir, root)) = init_repo_with_commit() else {
-            return;
-        };
+        require_git();
+        let (_dir, root) = init_repo_with_commit().expect("test git repo setup must succeed");
         assert!(git_run(&root, &["mv", "docs/guide.md", "docs/renamed.md"]));
         let changes = compute_changes(&root, Some("HEAD"), None).unwrap();
         assert!(
@@ -601,9 +574,7 @@ mod tests {
 
     #[test]
     fn non_repo_root_fails_closed() {
-        if !git_available() {
-            return;
-        }
+        require_git();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         // No `git init`: both the base resolution and the untracked listing

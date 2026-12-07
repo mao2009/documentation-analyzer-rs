@@ -233,13 +233,22 @@ pub fn analyze(
         evasion::check_against_trusted(root, trusted, contract, &changes, &mut diagnostics);
     }
 
+    // Pin the base revision once: every history/blob comparison below
+    // (obligations, ADR history) must target the SAME snapshot the diff
+    // was computed from. Resolution failure here mirrors compute_changes'
+    // fail-closed DOC102, so fall back to the raw name only when the diff
+    // itself already errored (changes empty + DOC102 already emitted).
+    let base_name = options.base.as_deref().unwrap_or("HEAD");
+    let pinned_base: Option<String> = git::resolve_base(root, base_name).ok();
+    let blob_base: &str = pinned_base.as_deref().unwrap_or(base_name);
+
     if !changes.is_empty() {
         // Content-aware entry point: enables whitespace-only evasion
-        // detection (fail-soft inside). `base` mirrors compute_changes'
-        // default so `git show` targets the same revision the diff used.
+        // detection (fail-soft inside). Pinned SHA keeps `git show`
+        // aligned with the diff snapshot.
         change::check_change_requirements_with_content(
             root,
-            options.base.as_deref().unwrap_or("HEAD"),
+            blob_base,
             contract,
             &changes,
             &mut diagnostics,
@@ -248,7 +257,7 @@ pub fn analyze(
         // (DOC104) need the same base revision the diff was computed from.
         adr::check_adr_history(
             root,
-            options.base.as_deref().unwrap_or("HEAD"),
+            blob_base,
             contract,
             &changes,
             &documents,
