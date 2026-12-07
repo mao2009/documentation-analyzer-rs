@@ -1,0 +1,13 @@
+[workspace]
+members = [
+    "crates/documentation-contract",
+    "crates/documentation-analyzer",
+    "crates/documentation-analyzer-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"

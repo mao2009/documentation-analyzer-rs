@@ -1,0 +1,600 @@
+//! File discovery: glob-based classification with safety guards.
+//!
+//! - Symlinks are never followed (both root and entries).
+//! - Absolute patterns, `..`, and escapes outside `root` are rejected.
+//! - Classification is first-match-wins over `documentTypes` order.
+//! - Non-UTF-8 paths are disambiguated deterministically (FNV-1a suffix).
+//! - Path separators are only normalized on Windows; on Unix a backslash
+//!   is a valid filename byte and is preserved.
+
+use std::path::{Path, PathBuf};
+
+use documentation_contract::Contract;
+
+/// Refuse to read documents larger than this (2 MiB). The size is
+/// pre-checked via `symlink_metadata` and the actual read is capped, so a
+/// file that lies about its size still cannot exhaust memory.
+pub const MAX_DOCUMENT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Prefix length probed for binary content. The read buffer is already
+/// capped at [`MAX_DOCUMENT_BYTES`] + 1, so the NUL scan covers the whole
+/// buffered content (a superset of this first-chunk probe).
+pub const BINARY_PROBE_BYTES: usize = 8 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredFile {
+    pub path: PathBuf,
+    pub rel: String,
+    pub document_type: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DiscoveryError {
+    #[error("unsafe pattern '{0}': absolute paths and '..' are forbidden")]
+    UnsafePattern(String),
+    #[error("walk error: {0}")]
+    Walk(String),
+}
+
+/// Outcome of reading one document file. Every unanalyzable case is an
+/// explicit variant (fail-closed); nothing is silently skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocumentReadOutcome {
+    /// Valid UTF-8 text, within the size guard.
+    Text(String),
+    /// I/O failure (unreadable, vanished, symlink smuggled past discovery).
+    Io(String),
+    /// Bytes are present but are not a text document (binary NUL content
+    /// or invalid UTF-8). Callers must report a DOC006-class error.
+    NotText { reason: String },
+    /// Over the size guard. `actual` is the metadata size when known,
+    /// otherwise the capped probe length. Callers must report DOC401.
+    TooLarge { actual: Option<u64> },
+}
+
+/// Read a document with pre-checks: symlink refusal, metadata size
+/// pre-check, capped read, binary (NUL) probe, then UTF-8 validation.
+pub fn read_document_text(path: &Path) -> DocumentReadOutcome {
+    let meta_size: Option<u64> = match std::fs::symlink_metadata(path) {
+        Ok(m) => {
+            if m.file_type().is_symlink() {
+                return DocumentReadOutcome::Io("refused to follow symlink".to_string());
+            }
+            if m.len() > MAX_DOCUMENT_BYTES {
+                return DocumentReadOutcome::TooLarge {
+                    actual: Some(m.len()),
+                };
+            }
+            Some(m.len())
+        }
+        // Metadata raced or is unreadable: fall through to the capped open
+        // below, which re-reports the concrete I/O error.
+        Err(_) => None,
+    };
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return DocumentReadOutcome::Io(e.to_string()),
+    };
+    // Cap the read so a file that lied about its size (sparse, racing,
+    // /proc-style) still cannot OOM: at most MAX + 1 bytes are buffered.
+    let mut buf = Vec::new();
+    let read_result = {
+        use std::io::Read as _;
+        file.take(MAX_DOCUMENT_BYTES + 1).read_to_end(&mut buf)
+    };
+    if let Err(e) = read_result {
+        return DocumentReadOutcome::Io(e.to_string());
+    }
+    if buf.len() as u64 > MAX_DOCUMENT_BYTES {
+        return DocumentReadOutcome::TooLarge {
+            actual: meta_size.or(Some(buf.len() as u64)),
+        };
+    }
+    // Binary probe: any NUL byte means "not a text document", even when the
+    // bytes are otherwise valid UTF-8 (which would parse as garbage).
+    if buf.contains(&0u8) {
+        return DocumentReadOutcome::NotText {
+            reason: "binary content detected (NUL byte)".to_string(),
+        };
+    }
+    match String::from_utf8(buf) {
+        Ok(text) => DocumentReadOutcome::Text(text),
+        Err(_) => DocumentReadOutcome::NotText {
+            reason: "invalid UTF-8".to_string(),
+        },
+    }
+}
+
+/// FNV-1a (64-bit) over raw bytes. Inline (no dependency) and deterministic
+/// across runs (unlike `DefaultHasher`, whose keys are random per process).
+pub fn fnv1a_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Raw bytes of a relative path for hashing. Unix paths are byte strings;
+/// elsewhere the UTF-16 units are hashed little-endian (deterministic).
+fn original_path_bytes(rel: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        rel.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        let mut out = Vec::new();
+        for unit in rel.as_os_str().encode_wide() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Display/key string for a root-relative path.
+///
+/// - Separators are normalized to `/` on Windows only; on Unix a
+///   backslash is an ordinary filename byte and is preserved.
+/// - When the path is not valid Unicode, `to_string_lossy` would collapse
+///   distinct paths to one `�`-containing string. In that case a
+///   deterministic FNV-1a suffix over the original bytes is appended so
+///   distinct files stay distinct across runs.
+pub fn display_rel(rel: &Path) -> String {
+    let lossy = rel.to_string_lossy();
+    let mut normalized = lossy.into_owned();
+    if cfg!(windows) {
+        normalized = normalized.replace('\\', "/");
+    }
+    if normalized.contains('�') {
+        let hash = fnv1a_hex(&original_path_bytes(rel));
+        normalized.push('#');
+        normalized.push_str(&hash);
+    }
+    normalized
+}
+
+pub fn discover_files(root: &Path, contract: &Contract) -> anyhow::Result<Vec<DiscoveredFile>> {
+    // A symlinked root is never followed: it classifies nothing.
+    if std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    // Never descend into .git / target. filter_entry is chained directly
+    // so the iterator type stays consistent; it prunes matching directories
+    // at every depth.
+    let walker = walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            name != ".git" && name != "target"
+        });
+    for entry in walker {
+        let entry = entry.map_err(|e| DiscoveryError::Walk(e.to_string()))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        // Skip symlinks entirely (never follow or classify them), including
+        // dangling links (which never report as plain files here).
+        if entry.file_type().is_symlink() {
+            continue;
+        }
+        let rel_path = entry
+            .path()
+            .strip_prefix(root)
+            .map_err(|e| DiscoveryError::Walk(e.to_string()))?;
+        let rel = display_rel(rel_path);
+        if rel.is_empty() {
+            continue;
+        }
+        let doc_type = classify(&rel, contract)?;
+        out.push(DiscoveredFile {
+            path: entry.path().to_path_buf(),
+            rel,
+            document_type: doc_type,
+        });
+    }
+    out.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(out)
+}
+
+fn matches_any(patterns: &[String], rel: &str) -> anyhow::Result<bool> {
+    for p in patterns {
+        if p.starts_with('/') || Path::new(p).is_absolute() || p.contains("..") {
+            return Err(DiscoveryError::UnsafePattern(p.clone()).into());
+        }
+        let pat = glob::Pattern::new(p).map_err(|e| anyhow::anyhow!("invalid glob '{p}': {e}"))?;
+        if pat.matches_with(
+            rel,
+            glob::MatchOptions {
+                case_sensitive: true,
+                require_literal_separator: true,
+                require_literal_leading_dot: false,
+            },
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn classify(rel: &str, contract: &Contract) -> anyhow::Result<Option<String>> {
+    for dt in &contract.document_types {
+        if matches_any(&dt.paths, rel)? && !matches_any(&dt.exclude, rel)? {
+            return Ok(Some(dt.name.clone()));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AnalyzeOptions, Severity};
+
+    fn spec_contract() -> Contract {
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "documentTypes": [{
+                "name": "spec",
+                "paths": ["docs/*.md"],
+                "requiredSections": [],
+                "bannedPlaceholders": []
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn write_bytes(root: &Path, rel: &str, bytes: &[u8]) -> PathBuf {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn analyze_docs(
+        files: &[(&str, &[u8])],
+    ) -> (tempfile::TempDir, crate::AnalysisResult, Contract) {
+        let dir = tempfile::tempdir().unwrap();
+        let contract = spec_contract();
+        documentation_contract::validate_contract(&contract).unwrap();
+        for (rel, bytes) in files {
+            write_bytes(dir.path(), rel, bytes);
+        }
+        let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        (dir, result, contract)
+    }
+
+    #[test]
+    fn rejects_parent_patterns() {
+        let err = matches_any(&["../x/*.md".to_string()], "a/b.md").unwrap_err();
+        assert!(err.to_string().contains("unsafe"));
+    }
+
+    // H5(a): invalid-UTF-8 .md is an explicit deterministic DOC006 error,
+    // never a silent pass and never a panic.
+    #[test]
+    fn invalid_utf8_is_doc006_not_text() {
+        let (_dir, result, _) = analyze_docs(&[("docs/bad.md", b"# T\xff\xfe\n")]);
+        assert!(
+            !result.documents.iter().any(|d| d.rel == "docs/bad.md"),
+            "unreadable file must not appear as a parsed document"
+        );
+        let diag = result
+            .diagnostics
+            .iter()
+            .find(|d| d.id == "DOC006" && d.path == "docs/bad.md")
+            .expect("expected DOC006 for invalid UTF-8");
+        assert_eq!(diag.severity, Severity::Error);
+        assert!(
+            diag.message.contains("not a text document"),
+            "deterministic message, got: {}",
+            diag.message
+        );
+    }
+
+    // H5(b): NUL-containing but valid-UTF-8 .md must not parse as garbage.
+    #[test]
+    fn nul_content_is_doc006_not_text() {
+        let (_dir, result, _) = analyze_docs(&[("docs/nul.md", b"# Title\x00garbage\n\nbody\n")]);
+        assert!(
+            !result.documents.iter().any(|d| d.rel == "docs/nul.md"),
+            "binary file must not appear as a parsed document"
+        );
+        let diag = result
+            .diagnostics
+            .iter()
+            .find(|d| d.id == "DOC006" && d.path == "docs/nul.md")
+            .expect("expected DOC006 for NUL content");
+        assert_eq!(diag.severity, Severity::Error);
+        assert!(diag.message.contains("not a text document"));
+    }
+
+    // H5(c): oversized files are refused via pre-check + capped read.
+    #[test]
+    fn oversize_prefers_doc401_without_full_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("docs/big.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Build a >2MiB body on disk without holding two copies in memory.
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&path).unwrap();
+            let chunk = vec![b'x'; 64 * 1024];
+            for _ in 0..33 {
+                f.write_all(&chunk).unwrap();
+            }
+        }
+        match read_document_text(&path) {
+            DocumentReadOutcome::TooLarge { actual } => {
+                assert!(actual.unwrap_or(0) > MAX_DOCUMENT_BYTES);
+            }
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+        // End-to-end: DOC401, fail-closed, never parsed.
+        let contract = spec_contract();
+        let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.id == "DOC401" && d.path == "docs/big.md"),
+            "expected DOC401, got: {:?}",
+            result.diagnostics
+        );
+        assert!(!result.documents.iter().any(|d| d.rel == "docs/big.md"));
+    }
+
+    // H5(c) boundary: exactly MAX bytes still reads (guard is strict >).
+    #[test]
+    fn exactly_at_limit_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("docs/edge.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&path).unwrap();
+            let remaining = MAX_DOCUMENT_BYTES as usize;
+            let chunk = vec![b'a'; 64 * 1024];
+            let mut left = remaining;
+            while left > 0 {
+                let n = left.min(chunk.len());
+                f.write_all(&chunk[..n]).unwrap();
+                left -= n;
+            }
+        }
+        assert!(
+            matches!(read_document_text(&path), DocumentReadOutcome::Text(_)),
+            "exactly-MAX file must not be refused"
+        );
+    }
+
+    // H5(d): lossy collisions are deterministically disambiguated (FNV-1a).
+    #[test]
+    fn fnv1a_is_deterministic_and_sensitive() {
+        assert_eq!(fnv1a_hex(b"abc"), fnv1a_hex(b"abc"));
+        assert_ne!(fnv1a_hex(b"abc"), fnv1a_hex(b"abd"));
+        assert_eq!(fnv1a_hex(b"").len(), 16);
+    }
+
+    // Linux-only: APFS (macOS) and Windows cannot represent non-UTF-8
+    // names at all, so the collision path is unreachable there; the pure
+    // FNV-1a unit test above runs on every platform.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_paths_do_not_collide() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+        // Two distinct non-UTF-8 names that lossy-map to the same string.
+        let a = OsString::from_vec(b"docs/a\xff.md".to_vec());
+        let b = OsString::from_vec(b"docs/a\xfe.md".to_vec());
+        std::fs::write(dir.path().join(&a), b"# A\n").unwrap();
+        std::fs::write(dir.path().join(&b), b"# B\n").unwrap();
+        let contract = spec_contract();
+        let files = discover_files(dir.path(), &contract).unwrap();
+        let rels: Vec<&str> = files
+            .iter()
+            .filter(|f| f.rel.starts_with("docs/a"))
+            .map(|f| f.rel.as_str())
+            .collect();
+        assert_eq!(rels.len(), 2, "both files must be discovered: {rels:?}");
+        assert_ne!(rels[0], rels[1], "lossy collision must be disambiguated");
+        assert!(
+            rels.iter().all(|r| r.contains('�') && r.contains('#')),
+            "disambiguated rels carry marker + hash: {rels:?}"
+        );
+        // Determinism across runs.
+        let again = discover_files(dir.path(), &contract).unwrap();
+        assert_eq!(
+            files.iter().map(|f| &f.rel).collect::<Vec<_>>(),
+            again.iter().map(|f| &f.rel).collect::<Vec<_>>()
+        );
+    }
+
+    // H5(e): on Unix a backslash is a filename byte, not a separator.
+    #[test]
+    fn backslash_preserved_on_unix() {
+        let rel = display_rel(Path::new("docs/a\\b.md"));
+        if cfg!(windows) {
+            assert_eq!(rel, "docs/a/b.md");
+        } else {
+            assert_eq!(rel, "docs/a\\b.md", "backslash must not be rewritten");
+        }
+        // End-to-end: on unix the file keeps one path segment, so
+        // docs/*.md (which requires no nested separator) does not match
+        // and no phantom nested path appears. On Windows a backslash IS a
+        // separator, so the same name is genuinely nested docs/a/b.md.
+        let (_dir, result, _) = analyze_docs(&[("docs/a\\b.md", b"# T\n")]);
+        let rels: Vec<&str> = result.documents.iter().map(|d| d.rel.as_str()).collect();
+        if cfg!(windows) {
+            assert_eq!(
+                rels,
+                vec!["docs/a/b.md"],
+                "backslash is a separator on Windows: {rels:?}"
+            );
+        } else {
+            assert!(
+                !rels.contains(&"docs/a/b.md"),
+                "backslash file must not be re-pathed: {rels:?}"
+            );
+        }
+    }
+
+    // H5(f): symlinks are never followed or classified.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_file_is_skipped() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        write_bytes(dir.path(), "docs/real.md", b"# Real\n");
+        symlink("/etc/hostname", dir.path().join("docs/evil.md")).unwrap();
+        let contract = spec_contract();
+        let files = discover_files(dir.path(), &contract).unwrap();
+        assert!(files.iter().any(|f| f.rel == "docs/real.md"));
+        assert!(!files.iter().any(|f| f.rel.contains("evil")));
+        // analyze() is also fail-closed: no crash, no evil document.
+        let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        assert!(!result.documents.iter().any(|d| d.rel.contains("evil")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_dir_is_not_descended() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        write_bytes(outside.path(), "secret.md", b"# Secret\n");
+        let dir = tempfile::tempdir().unwrap();
+        write_bytes(dir.path(), "docs/real.md", b"# Real\n");
+        symlink(outside.path(), dir.path().join("docs/linkdir")).unwrap();
+        let contract = spec_contract();
+        let files = discover_files(dir.path(), &contract).unwrap();
+        assert!(!files.iter().any(|f| f.rel.contains("secret")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_root_classifies_nothing() {
+        use std::os::unix::fs::symlink;
+        let target = tempfile::tempdir().unwrap();
+        write_bytes(target.path(), "docs/real.md", b"# Real\n");
+        let holder = tempfile::tempdir().unwrap();
+        let root_link = holder.path().join("rootlink");
+        symlink(target.path(), &root_link).unwrap();
+        let contract = spec_contract();
+        let files = discover_files(&root_link, &contract).unwrap();
+        assert!(files.is_empty(), "symlinked root must yield no files");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_is_skipped() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        write_bytes(dir.path(), "docs/real.md", b"# Real\n");
+        symlink(
+            dir.path().join("docs/no-such-target.md"),
+            dir.path().join("docs/dangling.md"),
+        )
+        .unwrap();
+        let contract = spec_contract();
+        let files = discover_files(dir.path(), &contract).unwrap();
+        assert!(!files.iter().any(|f| f.rel.contains("dangling")));
+        let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        assert!(!result.documents.iter().any(|d| d.rel.contains("dangling")));
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.path.contains("dangling")),
+            "dangling links are skipped, never errors: {:?}",
+            result.diagnostics
+        );
+    }
+
+    // M6: .git / target are pruned at every depth; contract exclude still
+    // classifies as untyped (DOC010 for stray docs keeps working).
+    #[test]
+    fn git_and_target_dirs_are_pruned() {
+        let contract = spec_contract();
+        let dir = tempfile::tempdir().unwrap();
+        write_bytes(dir.path(), "docs/real.md", b"# Real\n");
+        write_bytes(dir.path(), "target/evil.md", b"# Evil\n");
+        write_bytes(dir.path(), ".git/evil.md", b"# Evil\n");
+        write_bytes(dir.path(), "docs/target/nested.md", b"# Nested\n");
+        let files = discover_files(dir.path(), &contract).unwrap();
+        assert!(files.iter().any(|f| f.rel == "docs/real.md"));
+        assert!(!files.iter().any(|f| f.rel.contains("evil")));
+        assert!(
+            !files.iter().any(|f| f.rel == "docs/target/nested.md"),
+            "target/ pruned at depth too: {:?}",
+            files.iter().map(|f| &f.rel).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn contract_exclude_yields_untyped() {
+        let contract: Contract = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "documentTypes": [{
+                "name": "spec",
+                "paths": ["docs/*.md"],
+                "exclude": ["docs/draft-*.md"],
+                "requiredSections": [],
+                "bannedPlaceholders": []
+            }]
+        }))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        write_bytes(dir.path(), "docs/keep.md", b"# Keep\n");
+        write_bytes(dir.path(), "docs/draft-x.md", b"# Draft\n");
+        let mut files = discover_files(dir.path(), &contract).unwrap();
+        files.sort_by(|a, b| a.rel.cmp(&b.rel));
+        let keep = files.iter().find(|f| f.rel == "docs/keep.md").unwrap();
+        assert_eq!(keep.document_type.as_deref(), Some("spec"));
+        let draft = files.iter().find(|f| f.rel == "docs/draft-x.md").unwrap();
+        assert_eq!(draft.document_type, None, "excluded file stays untyped");
+    }
+
+    // M6 regression: unclassified markdown under docs/ is still DOC010.
+    #[test]
+    fn doc010_regression_for_stray_docs() {
+        // NOTE: spec_contract covers docs/*.md, so use an adr-only contract
+        // under which docs/stray.md is genuinely unclassified.
+        let dir = tempfile::tempdir().unwrap();
+        let contract: Contract = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "documentTypes": [{"name": "adr", "paths": ["docs/adr/*.md"]}]
+        }))
+        .unwrap();
+        write_bytes(dir.path(), "docs/stray.md", b"# Stray\n");
+        let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.id == "DOC010" && d.severity == Severity::Error),
+            "DOC010 must keep firing, got: {:?}",
+            result.diagnostics
+        );
+        // And .git/target noise never produces DOC010.
+        let dir = tempfile::tempdir().unwrap();
+        let contract = spec_contract();
+        write_bytes(dir.path(), "docs/real.md", b"# Real\n");
+        write_bytes(dir.path(), "target/noise.md", b"# Noise\n");
+        let result2 = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        assert!(
+            !result2
+                .diagnostics
+                .iter()
+                .any(|d| d.id == "DOC010" && d.path.contains("target")),
+            "pruned dirs must not emit DOC010: {:?}",
+            result2.diagnostics
+        );
+    }
+}

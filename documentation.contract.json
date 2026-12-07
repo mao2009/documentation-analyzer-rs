@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "documentTypes": [
+    {
+      "name": "adr",
+      "paths": ["docs/adr/*.md"],
+      "exclude": ["tests/fixtures/**"],
+      "filenamePattern": "^[0-9]{4}-[a-z0-9-]+\\.md$",
+      "requiredMetadata": ["id", "status", "date"],
+      "requiredSections": ["Context", "Decision", "Alternatives", "Consequences"],
+      "allowedStatuses": ["proposed", "accepted", "rejected", "deprecated", "superseded"],
+      "uniqueIds": true,
+      "allowEmptySections": false,
+      "bannedPlaceholders": ["TODO", "TBD", "FIXME", "XXX"]
+    },
+    {
+      "name": "readme",
+      "paths": ["README.md", "README.ja.md"],
+      "requiredMetadata": [],
+      "requiredSections": [],
+      "uniqueIds": false,
+      "allowEmptySections": true,
+      "bannedPlaceholders": []
+    },
+    {
+      "name": "agent-config",
+      "paths": ["AGENTS.md"],
+      "requiredMetadata": [],
+      "requiredSections": [],
+      "uniqueIds": false,
+      "allowEmptySections": true,
+      "bannedPlaceholders": []
+    }
+  ],
+  "changeRequirements": [
+    {
+      "id": "architecture-change",
+      "when": {
+        "paths": ["crates/*/src/**"]
+      },
+      "require": {
+        "documentType": "adr",
+        "change": "added-or-modified"
+      }
+    }
+  ],
+  "protected": {
+    "paths": [
+      "documentation.contract.json",
+      "schemas/*.json",
+      ".github/workflows/*.yml",
+      "crates/*/src/**"
+    ]
+  },
+  "exceptions": [],
+  "overDocumentation": {
+    "maxBytesPerDocument": 2097152,
+    "maxSectionsPerDocument": 40,
+    "maxAddedDocuments": 10,
+    "allowedDocumentTypes": ["adr", "readme", "agent-config"]
+  }
+}

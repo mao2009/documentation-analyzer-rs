@@ -1,0 +1,648 @@
+//! `documentation-analyzer` CLI.
+//!
+//! Exit codes: 0 = pass, 1 = rule violations, 2 = config/analysis/execution error.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use clap::{Args, Parser, Subcommand};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "documentation-analyzer",
+    version,
+    about = "Contract-driven documentation enforcement"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Initialize a starter contract and templates.
+    Init(InitArgs),
+    /// Check documents against the contract (exit 0 = pass, 1 = violations, 2 = config error).
+    Check(CheckArgs),
+    /// Validate the contract file itself.
+    ValidateContract(ValidateArgs),
+    /// List effective rules.
+    ListRules(ListRulesArgs),
+    /// Explain a diagnostic ID.
+    Explain(ExplainArgs),
+    /// Scaffold a new document from the contract.
+    New(NewArgs),
+    /// Print the document link graph as pretty JSON.
+    Graph(GraphArgs),
+}
+
+#[derive(Debug, Args)]
+struct InitArgs {
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    #[arg(long, default_value = "documentation.contract.json")]
+    contract: PathBuf,
+    #[arg(long, default_value = "false")]
+    force: bool,
+}
+
+/// Machine-readable output format for `check`.
+///
+/// A third format (e.g. SARIF) plugs in here as a new variant plus one
+/// `match` arm in `cmd_check`; the JSON shape for existing variants stays
+/// byte-identical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum OutputFormat {
+    Text,
+    Json,
+}
+
+#[derive(Debug, Args)]
+struct CheckArgs {
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    #[arg(long, default_value = "documentation.contract.json")]
+    contract: PathBuf,
+    #[arg(long)]
+    base: Option<String>,
+    #[arg(long)]
+    head: Option<String>,
+    /// Output format: text (human-readable) or json (pretty-printed diagnostics array).
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    format: OutputFormat,
+    #[arg(long, default_value = "false")]
+    strict: bool,
+    #[arg(long)]
+    trusted_contract: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct ValidateArgs {
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    #[arg(long, default_value = "documentation.contract.json")]
+    contract: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct ListRulesArgs {
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    #[arg(long, default_value = "documentation.contract.json")]
+    contract: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct GraphArgs {
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    #[arg(long, default_value = "documentation.contract.json")]
+    contract: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct ExplainArgs {
+    id: String,
+}
+
+#[derive(Debug, Args)]
+struct NewArgs {
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    #[arg(long, default_value = "documentation.contract.json")]
+    contract: PathBuf,
+    #[arg(value_name = "TYPE")]
+    doc_type: String,
+    #[arg(value_name = "PATH")]
+    path: PathBuf,
+    /// Front-matter date value (YYYY-MM-DD). When absent the date key is
+    /// omitted so a missing date surfaces honestly as DOC006 instead of a
+    /// fabricated value.
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    date: Option<String>,
+}
+
+fn main() {
+    let code = match run() {
+        Ok(pass) => {
+            if pass {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            2
+        }
+    };
+    std::process::exit(code);
+}
+
+fn run() -> Result<bool> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Init(a) => cmd_init(a).map(|()| true),
+        Command::Check(a) => cmd_check(a),
+        Command::ValidateContract(a) => cmd_validate(a).map(|()| true),
+        Command::ListRules(a) => cmd_list_rules(a).map(|()| true),
+        Command::Explain(a) => cmd_explain(a).map(|()| true),
+        Command::New(a) => cmd_new(a).map(|()| true),
+        Command::Graph(a) => cmd_graph(a).map(|()| true),
+    }
+}
+
+fn contract_path(root: &Path, contract: &Path) -> PathBuf {
+    if contract.is_absolute() {
+        contract.to_path_buf()
+    } else {
+        root.join(contract)
+    }
+}
+
+fn cmd_init(args: InitArgs) -> Result<()> {
+    let dest = contract_path(&args.root, &args.contract);
+    if dest.exists() && !args.force {
+        anyhow::bail!(
+            "contract already exists at {} (use --force to overwrite)",
+            dest.display()
+        );
+    }
+    std::fs::create_dir_all(dest.parent().unwrap_or(std::path::Path::new(".")))?;
+    std::fs::write(&dest, STARTER_CONTRACT)?;
+    println!("wrote {}", dest.display());
+    Ok(())
+}
+
+fn cmd_validate(args: ValidateArgs) -> Result<()> {
+    let path = contract_path(&args.root, &args.contract);
+    let contract = documentation_contract::load_contract(&path)
+        .with_context(|| format!("invalid contract {}", path.display()))?;
+    println!(
+        "contract OK: schemaVersion={}, {} documentTypes, {} changeRequirements",
+        contract.schema_version,
+        contract.document_types.len(),
+        contract.change_requirements.len()
+    );
+    Ok(())
+}
+
+fn cmd_check(args: CheckArgs) -> Result<bool> {
+    let path = contract_path(&args.root, &args.contract);
+    let contract = documentation_contract::load_contract(&path)
+        .with_context(|| format!("invalid contract {}", path.display()))?;
+    let trusted = match &args.trusted_contract {
+        Some(p) => Some(
+            documentation_contract::load_contract(p)
+                .with_context(|| format!("invalid trusted contract {}", p.display()))?,
+        ),
+        None => None,
+    };
+    let options = documentation_analyzer::AnalyzeOptions {
+        strict: args.strict,
+        base: args.base.clone(),
+        head: args.head.clone(),
+        trusted_contract: trusted,
+    };
+    let result = documentation_analyzer::analyze(&args.root, &contract, &options)?;
+    match args.format {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&result.diagnostics)?);
+        }
+        OutputFormat::Text => {
+            if result.diagnostics.is_empty() {
+                println!("OK: no diagnostics");
+            } else {
+                for d in &result.diagnostics {
+                    let loc = match (d.line, d.column) {
+                        (Some(l), Some(c)) => format!(":{l}:{c}"),
+                        (Some(l), None) => format!(":{l}"),
+                        _ => String::new(),
+                    };
+                    println!("[{}] {} {}{}: {}", d.severity, d.id, d.path, loc, d.message);
+                    if let Some(r) = &d.remediation {
+                        println!("  remediation: {r}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(documentation_analyzer::is_pass(
+        &result.diagnostics,
+        args.strict,
+    ))
+}
+
+fn cmd_list_rules(args: ListRulesArgs) -> Result<()> {
+    let path = contract_path(&args.root, &args.contract);
+    let contract = documentation_contract::load_contract(&path)?;
+    for dt in &contract.document_types {
+        println!("type: {}", dt.name);
+        println!("  paths: {}", dt.paths.join(", "));
+        if !dt.required_sections.is_empty() {
+            println!("  requiredSections: {}", dt.required_sections.join(", "));
+        }
+        if !dt.required_metadata.is_empty() {
+            println!("  requiredMetadata: {}", dt.required_metadata.join(", "));
+        }
+    }
+    for cr in &contract.change_requirements {
+        println!("changeRequirement: {} when={:?}", cr.id, cr.when.paths);
+    }
+    Ok(())
+}
+
+fn cmd_explain(args: ExplainArgs) -> Result<()> {
+    match explain_text(&args.id) {
+        Ok(text) => {
+            println!("{text}");
+            Ok(())
+        }
+        Err(()) => anyhow::bail!("unknown diagnostic id '{}'", args.id),
+    }
+}
+
+fn explain_text(id: &str) -> Result<String, ()> {
+    let upper = id.to_uppercase();
+    let body = match upper.as_str() {
+        "DOC001" => "DOC001 (planned; not yet emitted) missing required document list. Reserved for an explicit requiredDocuments contract field.",
+        "DOC002" => "DOC002 missing/duplicate required section: add the '## <Section>' heading (aliases allowed) or merge duplicates. Headings inside fenced code blocks do not count.",
+        "DOC003" => "DOC003 empty section: fill the section body with real content; whitespace or HTML comments alone do not count.",
+        "DOC004" => "DOC004 filename violation: rename the file to match filenamePattern.",
+        "DOC005" => "DOC005 (planned; not yet emitted) placement violation. Reserved for required-placement rules beyond paths classification.",
+        "DOC006" => "DOC006 missing required metadata: add the key to the YAML front matter. A value of \"-\" is an unfilled template marker, not real content: replace it with the actual value before requesting review.",
+        "DOC007" => "DOC007 invalid metadata value: use one of the allowed values.",
+        "DOC008" => "DOC008 duplicate document id: assign a unique id to each document; align ADR id with filename.",
+        "DOC009" => "DOC009 broken reference: fix the relative link or anchor; external URLs are not fetched.",
+        "DOC010" => "DOC010 unclassified document: add a documentType covering the path or move the file.",
+        "DOC011" => "DOC011 banned placeholder: replace TODO/TBD/FIXME-style placeholders with final text. Inline code spans are exempt; fenced code is never scanned.",
+        "DOC012" => "DOC012 section order violation: reorder sections to match sectionOrder.",
+        "DOC101" => "DOC101 missing ADR/document creation: the source change requires a new ADR or document in the same change.",
+        "DOC102" => "DOC102 missing document update / git failure: update the required docs, or fix the unresolvable --base commit (fail-closed).",
+        "DOC103" => "DOC103 accepted-ADR modification: accepted ADR bodies are immutable (metadata-only edits allowed); create a superseding ADR instead. Enforced on --base/--head diffs.",
+        "DOC104" => "DOC104 invalid status transition: follow the statusTransitions map. Enforced on --base/--head diffs; types without a map allow any transition.",
+        "DOC105" => "DOC105 missing successor: a superseded ADR must name an existing successor ADR.",
+        "DOC106" => "DOC106 successor inconsistency: the referenced ADR does not exist or forms a cycle.",
+        "DOC107" => "DOC107 reference to deprecated/superseded ADR: link to the current ADR instead.",
+        "DOC108" => "DOC108 ADR deleted: do not delete ADRs; supersede them.",
+        "DOC201" => "DOC201 protected contract changed: the contract itself was modified; CI must verify against the trusted base contract.",
+        "DOC202" => "DOC202 diagnostic severity relaxed: a required rule was removed or weakened without Owner approval.",
+        "DOC203" => "DOC203 verification target excluded: unjustified new exclude patterns vs the trusted contract. Enforced with --trusted-contract.",
+        "DOC204" => "DOC204 (planned; not yet emitted) baseline file protection. Reserved for a future baseline ratchet; unexpected baseline edits surface today as DOC206.",
+        "DOC205" => "DOC205 exception added without approval: remove it or obtain Owner approval.",
+        "DOC206" => "DOC206 trusted verification base changed: a protected path changed; CI must use the base-revision contract.",
+        "DOC301" => "DOC301 (partial) traceability: broken local links/anchors are enforced today; required-reference relations are planned.",
+        "DOC401" => "DOC401 over-documentation: the change adds too much, too large, or disallowed documentation. Add only what the change needs.",
+        _ => return Err(()),
+    };
+    Ok(format!("{upper}: {body}"))
+}
+
+fn cmd_new(args: NewArgs) -> Result<()> {
+    let path = contract_path(&args.root, &args.contract);
+    let contract = documentation_contract::load_contract(&path)?;
+    let dt = contract
+        .document_type(&args.doc_type)
+        .with_context(|| format!("unknown documentType '{}'", args.doc_type))?;
+    if let Some(date) = &args.date {
+        if !is_valid_date(date) {
+            anyhow::bail!("invalid --date '{date}': expected YYYY-MM-DD");
+        }
+    }
+    let dest = resolve_new_dest(&args.root, &args.path)?;
+    if dest.exists() {
+        anyhow::bail!("refusing to overwrite existing file {}", dest.display());
+    }
+    let mut out = String::from("---\n");
+    for key in &dt.required_metadata {
+        let value: Option<String> = if key == "status" {
+            Some(
+                dt.allowed_statuses
+                    .as_ref()
+                    .and_then(|s| s.first())
+                    .cloned()
+                    .unwrap_or_else(|| "proposed".to_string()),
+            )
+        } else if key == "date" {
+            // No fabricated default: without --date the key is omitted so
+            // the gap surfaces honestly as DOC006.
+            args.date.clone()
+        } else if key == "id" {
+            Some(
+                args.path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+            )
+        } else {
+            // Non-empty stub so required-metadata checks pass; the author
+            // replaces it with real content (never a banned placeholder).
+            // See DOC006 help: "-" is an unfilled template marker.
+            Some("-".to_string())
+        };
+        if let Some(value) = value {
+            out.push_str(&format!("{}: {}\n", key, yaml_escape(&value)));
+        }
+    }
+    out.push_str("---\n\n");
+    for section in &dt.required_sections {
+        // Starter prose, not a banned placeholder: a fresh scaffold passes
+        // its own gate (DOC003/DOC011) and the author fills in real content.
+        out.push_str(&format!(
+            "## {section}\n\nDescribe the {} here.\n\n",
+            section.to_lowercase()
+        ));
+    }
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(&dest, out)?;
+    println!("created {}", dest.display());
+    Ok(())
+}
+
+/// True when `s` matches `^\d{4}-\d{2}-\d{2}$`.
+fn is_valid_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    for (i, c) in b.iter().enumerate() {
+        if i == 4 || i == 7 {
+            continue;
+        }
+        if !c.is_ascii_digit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Quote a front-matter scalar when it would otherwise parse ambiguously:
+/// values containing `:`, `#`, `"`, `'`, newlines, or leading/trailing
+/// spaces are wrapped in double quotes with `\`, `"`, newlines, and
+/// carriage returns escaped.
+fn yaml_escape(value: &str) -> String {
+    // A bare `-` (or other bare indicators / keywords) would misparse as
+    // YAML syntax, so quote it: `new` stubs stay parseable and the engine
+    // flags the "-" template marker deterministically.
+    let bare_indicator = matches!(value, "-" | "~" | "null" | "true" | "false")
+        || value.starts_with(['-', '?', ':', '*', '&', '!', '|', '>', '%', '@', '`'])
+        || value.parse::<i64>().is_ok()
+        || value.parse::<f64>().is_ok();
+    let needs_quotes = value.is_empty()
+        || bare_indicator
+        || value.contains(':')
+        || value.contains('#')
+        || value.contains('"')
+        || value.contains('\'')
+        || value.contains('\n')
+        || value.contains('\r')
+        || value.starts_with(' ')
+        || value.starts_with('\t')
+        || value.ends_with(' ')
+        || value.ends_with('\t');
+    if !needs_quotes {
+        return value.to_string();
+    }
+    let mut q = String::with_capacity(value.len() + 2);
+    q.push('"');
+    for c in value.chars() {
+        match c {
+            '\\' => q.push_str("\\\\"),
+            '"' => q.push_str("\\\""),
+            '\n' => q.push_str("\\n"),
+            '\r' => q.push_str("\\r"),
+            _ => q.push(c),
+        }
+    }
+    q.push('"');
+    q
+}
+
+/// Resolve a `new` target under `--root` and refuse escapes.
+///
+/// Absolute targets must already sit under the (absolutized) root;
+/// relative targets are joined onto the root and lexically normalized so
+/// `..` cannot escape. Every existing ancestor strictly below the root
+/// is checked with `symlink_metadata` so a scaffold can never be written
+/// through a symlinked parent directory.
+fn resolve_new_dest(root: &Path, raw: &Path) -> Result<PathBuf> {
+    let cwd = std::env::current_dir().context("cannot determine current directory")?;
+    let abs_root = if root.is_absolute() {
+        normalize_path(root)
+    } else {
+        normalize_path(&cwd.join(root))
+    };
+    let dest = if raw.is_absolute() {
+        normalize_path(raw)
+    } else {
+        normalize_path(&abs_root.join(raw))
+    };
+    if dest != abs_root && !dest.starts_with(&abs_root) {
+        anyhow::bail!(
+            "refusing to write outside --root: {} is not under {}",
+            raw.display(),
+            root.display()
+        );
+    }
+    if dest == abs_root {
+        anyhow::bail!(
+            "refusing to write: {} resolves to --root itself",
+            raw.display()
+        );
+    }
+    // Refuse symlink parents below the root (the root itself is the
+    // caller's explicit anchor, e.g. a /tmp symlink on macOS, and is
+    // exempt). Only existing ancestors can be symlinks.
+    if let Some(parent) = dest.parent() {
+        let mut anc = parent;
+        loop {
+            if anc == abs_root {
+                break;
+            }
+            match std::fs::symlink_metadata(anc) {
+                Ok(md) if md.file_type().is_symlink() => {
+                    anyhow::bail!(
+                        "refusing to write through symlinked directory {}",
+                        anc.display()
+                    );
+                }
+                _ => {}
+            }
+            match anc.parent() {
+                Some(p) if p != anc => anc = p,
+                _ => break,
+            }
+            if !anc.starts_with(&abs_root) {
+                break;
+            }
+        }
+    }
+    Ok(dest)
+}
+
+/// Lexically normalize a path, resolving `.` and `..` without touching
+/// the filesystem.
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Pop a normal component; otherwise preserve `..` so the
+                // escape check below can reject it.
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            _ => out.push(comp.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn cmd_graph(args: GraphArgs) -> Result<()> {
+    let path = contract_path(&args.root, &args.contract);
+    let contract = documentation_contract::load_contract(&path)
+        .with_context(|| format!("invalid contract {}", path.display()))?;
+    // Default options, no base: the graph reflects the working tree only.
+    let options = documentation_analyzer::AnalyzeOptions::default();
+    let result = documentation_analyzer::analyze(&args.root, &contract, &options)?;
+
+    let mut nodes: Vec<serde_json::Value> = Vec::new();
+    for doc in &result.documents {
+        if let Some(doc_type) = &doc.document_type {
+            nodes.push(serde_json::json!({"path": doc.rel, "type": doc_type}));
+        }
+    }
+    nodes.sort_by(|a, b| {
+        a.get("path")
+            .and_then(|v| v.as_str())
+            .cmp(&b.get("path").and_then(|v| v.as_str()))
+    });
+
+    // Edges come from classified documents only. External URLs, pure
+    // anchors, escapes, and dangling targets never become edges.
+    let mut edge_set: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+    for doc in &result.documents {
+        if doc.document_type.is_none() {
+            continue;
+        }
+        let base = Path::new(&doc.rel)
+            .parent()
+            .unwrap_or_else(|| Path::new(""));
+        for link in &doc.parsed.links {
+            let target = link.target.trim();
+            if target.is_empty() {
+                continue;
+            }
+            if target.starts_with("http://")
+                || target.starts_with("https://")
+                || target.starts_with("mailto:")
+            {
+                continue;
+            }
+            if target.starts_with('#') {
+                continue;
+            }
+            let file_part = match target.split_once('#') {
+                Some((f, _)) => f.trim(),
+                None => target,
+            };
+            // Strip query strings like the DOC009 engine does.
+            let file_part = file_part.split('?').next().unwrap_or("").trim();
+            if file_part.is_empty() {
+                continue;
+            }
+            let normalized = lexical_normalize(&base.join(file_part));
+            if normalized.is_empty()
+                || normalized.starts_with("..")
+                || Path::new(&normalized).is_absolute()
+            {
+                continue;
+            }
+            if !args.root.join(&normalized).is_file() {
+                continue;
+            }
+            edge_set.insert((doc.rel.clone(), normalized));
+        }
+    }
+    let edges: Vec<serde_json::Value> = edge_set
+        .into_iter()
+        .map(|(from, to)| serde_json::json!({"from": from, "to": to}))
+        .collect();
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({"nodes": nodes, "edges": edges}))?
+    );
+    Ok(())
+}
+
+/// Lexically normalize a relative path, resolving `.` and `..` without
+/// touching the filesystem. Local to this file; mirrors the engine's
+/// link resolution so graph edges match DOC009 reachability.
+fn lexical_normalize(path: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for comp in path.components() {
+        use std::path::Component;
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.last().is_some_and(|p| p != "..") {
+                    parts.pop();
+                } else {
+                    parts.push("..".to_string());
+                }
+            }
+            Component::Normal(s) => parts.push(s.to_string_lossy().to_string()),
+            Component::RootDir | Component::Prefix(_) => {
+                parts.push(comp.as_os_str().to_string_lossy().to_string());
+            }
+        }
+    }
+    parts.join("/")
+}
+
+const STARTER_CONTRACT: &str = r#"{
+  "schemaVersion": 1,
+  "documentTypes": [
+    {
+      "name": "adr",
+      "paths": ["docs/adr/*.md"],
+      "filenamePattern": "^[0-9]{4}-[a-z0-9-]+\\.md$",
+      "requiredMetadata": ["id", "status", "date"],
+      "requiredSections": ["Context", "Decision", "Alternatives", "Consequences"],
+      "allowedStatuses": ["proposed", "accepted", "rejected", "deprecated", "superseded"],
+      "uniqueIds": true,
+      "allowEmptySections": false
+    },
+    {
+      "name": "readme",
+      "paths": ["README.md", "README.ja.md"],
+      "requiredMetadata": [],
+      "requiredSections": [],
+      "uniqueIds": false,
+      "allowEmptySections": true
+    }
+  ],
+  "changeRequirements": [],
+  "protected": {
+    "paths": ["documentation.contract.json", "schemas/*.json", ".github/workflows/*.yml"]
+  },
+  "exceptions": [],
+  "overDocumentation": {
+    "maxBytesPerDocument": 2097152,
+    "maxAddedDocuments": 10
+  }
+}
+"#;

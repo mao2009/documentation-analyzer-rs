@@ -1,0 +1,154 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/mao2009/documentation-analyzer-rs/schemas/documentation.contract.schema.json",
+  "title": "documentation.contract.json",
+  "description": "Single Source of Truth for contract-driven documentation enforcement.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "documentTypes"],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "documentTypes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "paths"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "paths": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "exclude": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "filenamePattern": { "type": "string", "minLength": 1 },
+          "requiredSections": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "allowedSections": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "sectionOrder": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "requiredMetadata": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "allowedStatuses": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "statusTransitions": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          },
+          "uniqueIds": { "type": "boolean" },
+          "allowEmptySections": { "type": "boolean" },
+          "sectionAliases": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          },
+          "bannedPlaceholders": {
+            "description": "Missing/null applies built-in defaults; an explicit empty array disables the check.",
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "idPattern": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "changeRequirements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "when", "require"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "when": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["paths"],
+            "properties": {
+              "paths": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
+          "require": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["change"],
+            "properties": {
+              "documentType": { "type": "string", "minLength": 1 },
+              "paths": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "change": {
+                "type": "string",
+                "enum": ["added", "modified", "added-or-modified"]
+              }
+            }
+          }
+        }
+      }
+    },
+    "protected": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "exceptions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["diagnosticId", "path"],
+        "properties": {
+          "diagnosticId": { "type": "string", "minLength": 1 },
+          "path": { "type": "string", "minLength": 1 },
+          "reason": { "type": "string" }
+        }
+      }
+    },
+    "overDocumentation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxBytesPerDocument": { "type": "integer", "minimum": 1 },
+        "maxSectionsPerDocument": { "type": "integer", "minimum": 1 },
+        "maxAddedDocuments": { "type": "integer", "minimum": 1 },
+        "allowedDocumentTypes": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}
