@@ -22,7 +22,7 @@ struct Cli {
 enum Command {
     /// Initialize a starter contract and templates.
     Init(InitArgs),
-    /// Check documents against the contract.
+    /// Check documents against the contract (exit 0 = pass, 1 = violations, 2 = config error).
     Check(CheckArgs),
     /// Validate the contract file itself.
     ValidateContract(ValidateArgs),
@@ -46,6 +46,17 @@ struct InitArgs {
     force: bool,
 }
 
+/// Machine-readable output format for `check`.
+///
+/// A third format (e.g. SARIF) plugs in here as a new variant plus one
+/// `match` arm in `cmd_check`; the JSON shape for existing variants stays
+/// byte-identical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum OutputFormat {
+    Text,
+    Json,
+}
+
 #[derive(Debug, Args)]
 struct CheckArgs {
     #[arg(long, default_value = ".")]
@@ -56,8 +67,9 @@ struct CheckArgs {
     base: Option<String>,
     #[arg(long)]
     head: Option<String>,
-    #[arg(long, default_value = "text")]
-    format: String,
+    /// Output format: text (human-readable) or json (pretty-printed diagnostics array).
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    format: OutputFormat,
     #[arg(long, default_value = "false")]
     strict: bool,
     #[arg(long)]
@@ -188,11 +200,11 @@ fn cmd_check(args: CheckArgs) -> Result<bool> {
         trusted_contract: trusted,
     };
     let result = documentation_analyzer::analyze(&args.root, &contract, &options)?;
-    match args.format.as_str() {
-        "json" => {
+    match args.format {
+        OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(&result.diagnostics)?);
         }
-        _ => {
+        OutputFormat::Text => {
             if result.diagnostics.is_empty() {
                 println!("OK: no diagnostics");
             } else {

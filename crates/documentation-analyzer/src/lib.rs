@@ -255,11 +255,62 @@ pub fn analyze(
     })
 }
 
-/// Returns true when the result has no error-level diagnostics.
+/// Returns true when the result passes: errors always fail, warnings fail
+/// only in strict mode, info/disabled never fail. `Disabled` is never
+/// emitted; it is accepted here for exhaustiveness.
 pub fn is_pass(diagnostics: &[Diagnostic], strict: bool) -> bool {
     diagnostics.iter().all(|d| match d.severity {
         Severity::Error => false,
-        Severity::Warning => strict,
+        Severity::Warning => !strict,
         Severity::Info | Severity::Disabled => true,
     })
+}
+
+#[cfg(test)]
+mod is_pass_tests {
+    use super::*;
+
+    fn diag(severity: Severity) -> Diagnostic {
+        Diagnostic {
+            id: "DOC000".to_string(),
+            severity,
+            message: "test".to_string(),
+            document_type: None,
+            path: "docs/a.md".to_string(),
+            line: None,
+            column: None,
+            contract_ref: None,
+            expected: None,
+            actual: None,
+            remediation: None,
+        }
+    }
+
+    #[test]
+    fn severity_strict_matrix() {
+        // (severity, strict, expected_pass)
+        let cases = [
+            (Severity::Error, false, false),
+            (Severity::Error, true, false),
+            (Severity::Warning, false, true),
+            (Severity::Warning, true, false),
+            (Severity::Info, false, true),
+            (Severity::Info, true, true),
+            (Severity::Disabled, false, true),
+            (Severity::Disabled, true, true),
+        ];
+        for (severity, strict, expected) in cases {
+            assert_eq!(
+                is_pass(&[diag(severity)], strict),
+                expected,
+                "severity={severity:?} strict={strict}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_passes_in_both_modes() {
+        assert!(is_pass(&[], false));
+        assert!(is_pass(&[], true));
+    }
 }
