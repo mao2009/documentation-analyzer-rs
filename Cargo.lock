@@ -151,6 +151,7 @@ dependencies = [
  "documentation-analyzer",
  "documentation-contract",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

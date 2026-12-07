@@ -32,6 +32,8 @@ enum Command {
     Explain(ExplainArgs),
     /// Scaffold a new document from the contract.
     New(NewArgs),
+    /// Print the document link graph as pretty JSON.
+    Graph(GraphArgs),
 }
 
 #[derive(Debug, Args)]
@@ -72,6 +74,14 @@ struct ValidateArgs {
 
 #[derive(Debug, Args)]
 struct ListRulesArgs {
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    #[arg(long, default_value = "documentation.contract.json")]
+    contract: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct GraphArgs {
     #[arg(long, default_value = ".")]
     root: PathBuf,
     #[arg(long, default_value = "documentation.contract.json")]
@@ -121,6 +131,7 @@ fn run() -> Result<bool> {
         Command::ListRules(a) => cmd_list_rules(a).map(|()| true),
         Command::Explain(a) => cmd_explain(a).map(|()| true),
         Command::New(a) => cmd_new(a).map(|()| true),
+        Command::Graph(a) => cmd_graph(a).map(|()| true),
     }
 }
 
@@ -314,6 +325,108 @@ fn cmd_new(args: NewArgs) -> Result<()> {
     std::fs::write(&args.path, out)?;
     println!("created {}", args.path.display());
     Ok(())
+}
+
+fn cmd_graph(args: GraphArgs) -> Result<()> {
+    let path = contract_path(&args.root, &args.contract);
+    let contract = documentation_contract::load_contract(&path)
+        .with_context(|| format!("invalid contract {}", path.display()))?;
+    // Default options, no base: the graph reflects the working tree only.
+    let options = documentation_analyzer::AnalyzeOptions::default();
+    let result = documentation_analyzer::analyze(&args.root, &contract, &options)?;
+
+    let mut nodes: Vec<serde_json::Value> = Vec::new();
+    for doc in &result.documents {
+        if let Some(doc_type) = &doc.document_type {
+            nodes.push(serde_json::json!({"path": doc.rel, "type": doc_type}));
+        }
+    }
+    nodes.sort_by(|a, b| {
+        a.get("path")
+            .and_then(|v| v.as_str())
+            .cmp(&b.get("path").and_then(|v| v.as_str()))
+    });
+
+    // Edges come from classified documents only. External URLs, pure
+    // anchors, escapes, and dangling targets never become edges.
+    let mut edge_set: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+    for doc in &result.documents {
+        if doc.document_type.is_none() {
+            continue;
+        }
+        let base = Path::new(&doc.rel)
+            .parent()
+            .unwrap_or_else(|| Path::new(""));
+        for link in &doc.parsed.links {
+            let target = link.target.trim();
+            if target.is_empty() {
+                continue;
+            }
+            if target.starts_with("http://")
+                || target.starts_with("https://")
+                || target.starts_with("mailto:")
+            {
+                continue;
+            }
+            if target.starts_with('#') {
+                continue;
+            }
+            let file_part = match target.split_once('#') {
+                Some((f, _)) => f.trim(),
+                None => target,
+            };
+            if file_part.is_empty() {
+                continue;
+            }
+            let normalized = lexical_normalize(&base.join(file_part));
+            if normalized.is_empty()
+                || normalized.starts_with("..")
+                || Path::new(&normalized).is_absolute()
+            {
+                continue;
+            }
+            if !args.root.join(&normalized).is_file() {
+                continue;
+            }
+            edge_set.insert((doc.rel.clone(), normalized));
+        }
+    }
+    let edges: Vec<serde_json::Value> = edge_set
+        .into_iter()
+        .map(|(from, to)| serde_json::json!({"from": from, "to": to}))
+        .collect();
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({"nodes": nodes, "edges": edges}))?
+    );
+    Ok(())
+}
+
+/// Lexically normalize a relative path, resolving `.` and `..` without
+/// touching the filesystem. Local to this file; mirrors the engine's
+/// link resolution so graph edges match DOC009 reachability.
+fn lexical_normalize(path: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for comp in path.components() {
+        use std::path::Component;
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.last().is_some_and(|p| p != "..") {
+                    parts.pop();
+                } else {
+                    parts.push("..".to_string());
+                }
+            }
+            Component::Normal(s) => parts.push(s.to_string_lossy().to_string()),
+            Component::RootDir | Component::Prefix(_) => {
+                parts.push(comp.as_os_str().to_string_lossy().to_string());
+            }
+        }
+    }
+    parts.join("/")
 }
 
 const STARTER_CONTRACT: &str = r#"{
