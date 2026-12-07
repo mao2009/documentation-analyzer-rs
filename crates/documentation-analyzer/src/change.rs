@@ -346,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn whitespace_only_edit_emits_doc102_warning() {
+    fn whitespace_only_edit_emits_doc102_error() {
         if !git_available() {
             return;
         }

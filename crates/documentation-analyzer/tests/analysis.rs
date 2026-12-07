@@ -85,7 +85,7 @@ fn accepted_adr_body_edit_is_doc103() {
       "documentTypes": [{
         "name": "adr",
         "paths": ["docs/adr/*.md"],
-        "requiredMetadata": ["id", "status"],
+        "requiredMetadata": ["id", "status", "date"],
         "requiredSections": ["Context", "Decision"],
         "allowedStatuses": ["proposed", "accepted"],
         "statusTransitions": {"proposed": ["accepted"], "accepted": []},
@@ -94,7 +94,7 @@ fn accepted_adr_body_edit_is_doc103() {
     }"#;
     std::fs::create_dir_all(root.join("docs/adr")).unwrap();
     std::fs::write(root.join("contract.json"), contract_text).unwrap();
-    let adr = "---\nid: 0001\nstatus: accepted\n---\n\n# T\n\n## Context\n\nC.\n\n## Decision\n\nOriginal decision.\n";
+    let adr = "---\nid: 0001\nstatus: accepted\ndate: 2026-12-07\n---\n\n# T\n\n## Context\n\nC.\n\n## Decision\n\nOriginal decision.\n";
     std::fs::write(root.join("docs/adr/0001-x.md"), adr).unwrap();
     git(&["init", "-q", "-b", "main", "."], root);
     git(
@@ -169,7 +169,7 @@ fn forbidden_status_transition_is_doc104() {
       "documentTypes": [{
         "name": "adr",
         "paths": ["docs/adr/*.md"],
-        "requiredMetadata": ["id", "status"],
+        "requiredMetadata": ["id", "status", "date"],
         "requiredSections": ["Context", "Decision"],
         "allowedStatuses": ["proposed", "accepted"],
         "statusTransitions": {"proposed": ["accepted"], "accepted": []},
@@ -179,7 +179,7 @@ fn forbidden_status_transition_is_doc104() {
     std::fs::create_dir_all(root.join("docs/adr")).unwrap();
     std::fs::write(root.join("contract.json"), contract_text).unwrap();
     let adr =
-        "---\nid: 0001\nstatus: accepted\n---\n\n# T\n\n## Context\n\nC.\n\n## Decision\n\nD.\n";
+        "---\nid: 0001\nstatus: accepted\ndate: 2026-12-07\n---\n\n# T\n\n## Context\n\nC.\n\n## Decision\n\nD.\n";
     std::fs::write(root.join("docs/adr/0001-x.md"), adr).unwrap();
     git(&["init", "-q", "-b", "main", "."], root);
     git(

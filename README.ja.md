@@ -57,6 +57,11 @@ shallow cloneでは履歴欠落がfail-closedのDOC102エラーになる。
 4. 診断を修正する（通過のための契約緩和は禁止）。
 5. 再検証し、適合後にPRを作成する。
 
+## 診断ID
+
+強制・計画の区分は英語READMEの Diagnostics 表を参照（DOC001/DOC005/DOC204は将来予約、DOC301は部分的）。
+`documentation-analyzer explain <ID>` で各IDの説明を表示できる。
+
 ## ライセンス
 
 MIT。[`LICENSE`](LICENSE) を参照。

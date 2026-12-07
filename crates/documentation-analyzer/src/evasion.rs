@@ -129,8 +129,14 @@ pub fn check_against_trusted(
                 }
                 // bannedPlaceholders: shrinkage (fewer tokens) weakens the
                 // check; explicit disable (`Some([])`) from a non-empty
-                // policy is the weakest change of all.
+                // policy is the weakest change of all. Trusted-unset means
+                // defaults are enforced, so None -> Some([]) also weakens.
                 match (&tdt.banned_placeholders, &cdt.banned_placeholders) {
+                    (None, Some(c)) if c.is_empty() => diagnostics.push(mk_relax(
+                        "DOC202",
+                        &tdt.name,
+                        "bannedPlaceholders was explicitly disabled".to_string(),
+                    )),
                     (None, _) => {}
                     (Some(t), Some(c)) => {
                         for ph in t {
@@ -151,17 +157,63 @@ pub fn check_against_trusted(
                     (Some(_), None) => {}
                 }
                 // allowedSections: additions widen what may appear; removals
-                // narrow (allowed). Only additions flag.
-                if let (Some(t), Some(c)) = (&tdt.allowed_sections, &cdt.allowed_sections) {
-                    for s in c {
-                        if !t.contains(s) {
-                            diagnostics.push(mk_relax(
-                                "DOC202",
-                                &tdt.name,
-                                format!("allowedSections gained '{s}'"),
-                            ));
+                // narrow (allowed). Removing the allowlist entirely
+                // (Some -> None) disables the check and must flag.
+                match (&tdt.allowed_sections, &cdt.allowed_sections) {
+                    (Some(t), Some(c)) => {
+                        for s in c {
+                            if !t.contains(s) {
+                                diagnostics.push(mk_relax(
+                                    "DOC202",
+                                    &tdt.name,
+                                    format!("allowedSections gained '{s}'"),
+                                ));
+                            }
                         }
                     }
+                    (Some(_), None) => diagnostics.push(mk_relax(
+                        "DOC202",
+                        &tdt.name,
+                        "allowedSections was removed (section allowlist disabled)".to_string(),
+                    )),
+                    (None, _) => {}
+                }
+                // statusTransitions: added keys/targets or map removal widen
+                // what transitions are permitted (neutering DOC104) and must
+                // flag. Pure removals narrow the policy and stay silent.
+                // A brand-new map (None -> Some) only restricts and stays
+                // silent.
+                match (&tdt.status_transitions, &cdt.status_transitions) {
+                    (Some(t), Some(c)) => {
+                        for (from, targets) in c {
+                            match t.get(from) {
+                                None => diagnostics.push(mk_relax(
+                                    "DOC202",
+                                    &tdt.name,
+                                    format!("statusTransitions gained source '{from}'"),
+                                )),
+                                Some(old) => {
+                                    for tgt in targets {
+                                        if !old.contains(tgt) {
+                                            diagnostics.push(mk_relax(
+                                                "DOC202",
+                                                &tdt.name,
+                                                format!(
+                                                    "statusTransitions gained '{from} -> {tgt}'"
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (Some(_), None) => diagnostics.push(mk_relax(
+                        "DOC202",
+                        &tdt.name,
+                        "statusTransitions was removed (transition checks disabled)".to_string(),
+                    )),
+                    (None, _) => {}
                 }
                 // sectionOrder: any change reorders enforcement.
                 if tdt.section_order != cdt.section_order {
@@ -758,6 +810,84 @@ mod tests {
                 .iter()
                 .any(|d| d.id == "DOC206" && d.severity == Severity::Error),
             "expected DOC206 error, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn allowed_sections_removal_is_doc202() {
+        let (t, c) = contracts(
+            adr_type("adr", |dt| {
+                dt["allowedSections"] = json!(["Context", "Decision"]);
+            }),
+            adr_type("adr", |_| {}),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags).iter().any(|d| d
+                .actual
+                .as_deref()
+                .unwrap_or("")
+                .contains("allowedSections")),
+            "allowedSections removal must flag, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn status_transition_additions_are_doc202() {
+        let (t, c) = contracts(
+            adr_type("adr", |dt| {
+                dt["statusTransitions"] = json!({"proposed": ["accepted"]});
+            }),
+            adr_type("adr", |dt| {
+                dt["statusTransitions"] =
+                    json!({"proposed": ["accepted"], "accepted": ["proposed"]});
+            }),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags).iter().any(|d| {
+                let a = d.actual.as_deref().unwrap_or("");
+                a.contains("accepted -> proposed") || a.contains("gained source 'accepted'")
+            }),
+            "added transition must flag, got: {diags:?}"
+        );
+        let (_, c2) = contracts(
+            adr_type("adr", |dt| {
+                dt["statusTransitions"] = json!({"proposed": ["accepted"]});
+            }),
+            adr_type("adr", |_| {}),
+        );
+        let mut diags2 = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c2, &[], &mut diags2);
+        assert!(
+            doc202s(&diags2).iter().any(|d| d
+                .actual
+                .as_deref()
+                .unwrap_or("")
+                .contains("statusTransitions was removed")),
+            "map removal must flag, got: {diags2:?}"
+        );
+    }
+
+    #[test]
+    fn defaults_to_disabled_placeholders_is_doc202() {
+        let (t, c) = contracts(
+            adr_type("adr", |_| {}),
+            adr_type("adr", |dt| {
+                dt["bannedPlaceholders"] = json!([]);
+            }),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags).iter().any(|d| d
+                .actual
+                .as_deref()
+                .unwrap_or("")
+                .contains("explicitly disabled")),
+            "None -> disabled must flag, got: {diags:?}"
         );
     }
 }

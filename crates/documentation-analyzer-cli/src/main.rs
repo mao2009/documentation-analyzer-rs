@@ -383,6 +383,8 @@ fn cmd_graph(args: GraphArgs) -> Result<()> {
                 Some((f, _)) => f.trim(),
                 None => target,
             };
+            // Strip query strings like the DOC009 engine does.
+            let file_part = file_part.split('?').next().unwrap_or("").trim();
             if file_part.is_empty() {
                 continue;
             }
