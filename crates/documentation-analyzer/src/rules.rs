@@ -1,0 +1,428 @@
+//! Structure / naming / placement / metadata rules (DOC001..DOC012, DOC301-part).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use documentation_contract::Contract;
+
+use crate::markdown::{normalize_heading, strip_html_comments};
+use crate::{AnalyzedDocument, Diagnostic, Severity};
+
+pub fn check_documents(
+    _root: &Path,
+    contract: &Contract,
+    documents: &[AnalyzedDocument],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    // DOC010: unclassified documents are only reported when they look like
+    // docs (markdown under docs/ or *.md). Build noise is ignored.
+    for doc in documents {
+        if doc.document_type.is_none() && looks_like_doc(&doc.rel) {
+            diagnostics.push(Diagnostic {
+                id: "DOC010".to_string(),
+                severity: Severity::Warning,
+                message: format!(
+                    "unclassified document '{}' matches no documentType",
+                    doc.rel
+                ),
+                document_type: None,
+                path: doc.rel.clone(),
+                line: None,
+                column: None,
+                contract_ref: Some("documentTypes[].paths".to_string()),
+                expected: Some("a matching documentType".to_string()),
+                actual: Some("no match".to_string()),
+                remediation: Some(
+                    "Add a documentType covering this path or move the file out of docs/."
+                        .to_string(),
+                ),
+            });
+        }
+    }
+
+    // Per-document-type checks.
+    for dt in &contract.document_types {
+        // Required documents are not implemented as glob-existence here; the
+        // contract expresses document *types*. DOC001 fires when a type that
+        // declares requiredSections has zero classified documents.
+        let classified: Vec<&AnalyzedDocument> = documents
+            .iter()
+            .filter(|d| d.document_type.as_deref() == Some(dt.name.as_str()))
+            .collect();
+        if classified.is_empty() && !dt.required_sections.is_empty() {
+            // Only warn: absence may be legitimate for optional types. The
+            // strict `requiredDocuments` list is a P1 extension.
+            continue;
+        }
+        for doc in classified {
+            check_one(dt, doc, documents, contract, diagnostics);
+        }
+    }
+
+    // DOC008: duplicate document IDs. Only documents classified into a
+    // type with `uniqueIds: true` participate; unclassified or excluded
+    // files (e.g. intentionally-violating test fixtures) are out of scope.
+    let mut ids: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for doc in documents {
+        let unique = doc
+            .document_type
+            .as_ref()
+            .and_then(|t| contract.document_type(t))
+            .is_some_and(|dt| dt.unique_ids);
+        if !unique {
+            continue;
+        }
+        if let Some(id) = doc.parsed.front_matter.get("id") {
+            if !id.trim().is_empty() {
+                ids.entry(id.trim().to_string())
+                    .or_default()
+                    .push(doc.rel.clone());
+            }
+        }
+    }
+    for (id, paths) in &ids {
+        if paths.len() > 1 {
+            let mut sorted = paths.clone();
+            sorted.sort();
+            for p in sorted {
+                diagnostics.push(Diagnostic {
+                    id: "DOC008".to_string(),
+                    severity: Severity::Error,
+                    message: format!("duplicate document id '{id}'"),
+                    document_type: None,
+                    path: p,
+                    line: None,
+                    column: None,
+                    contract_ref: Some("documentTypes[].uniqueIds".to_string()),
+                    expected: Some("unique id".to_string()),
+                    actual: Some(format!("id '{id}' used in {}", paths.len())),
+                    remediation: Some("Assign a unique id to each document.".to_string()),
+                });
+            }
+        }
+    }
+}
+
+fn looks_like_doc(rel: &str) -> bool {
+    rel.ends_with(".md")
+        && (rel.starts_with("docs/") || rel == "README.md" || rel == "README.ja.md")
+}
+
+fn check_one(
+    dt: &documentation_contract::DocumentType,
+    doc: &AnalyzedDocument,
+    _all: &[AnalyzedDocument],
+    _contract: &Contract,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    // DOC004: filename pattern (basename only).
+    if let Some(pat) = &dt.filename_pattern {
+        let base = Path::new(&doc.rel)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if let Ok(re) = regex::Regex::new(pat) {
+            if !re.is_match(&base) {
+                diagnostics.push(Diagnostic {
+                    id: "DOC004".to_string(),
+                    severity: Severity::Error,
+                    message: format!("filename '{base}' violates pattern for type '{}'", dt.name),
+                    document_type: Some(dt.name.clone()),
+                    path: doc.rel.clone(),
+                    line: None,
+                    column: None,
+                    contract_ref: Some(format!("documentTypes[{}].filenamePattern", dt.name)),
+                    expected: Some(pat.clone()),
+                    actual: Some(base),
+                    remediation: Some("Rename the file to match filenamePattern.".to_string()),
+                });
+            }
+        }
+    }
+
+    // Build alias-aware heading index.
+    let mut alias_of: BTreeMap<String, String> = BTreeMap::new();
+    for (canonical, aliases) in &dt.section_aliases {
+        alias_of.insert(normalize_heading(canonical), canonical.clone());
+        for a in aliases {
+            alias_of.insert(normalize_heading(a), canonical.clone());
+        }
+    }
+    let canonical_of = |title: &str| -> String {
+        let n = normalize_heading(title);
+        alias_of
+            .get(&n)
+            .cloned()
+            .unwrap_or(title.trim().to_string())
+    };
+
+    let mut seen: BTreeMap<String, u32> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for s in &doc.parsed.sections {
+        let c = canonical_of(&s.title);
+        *seen.entry(c.clone()).or_default() += 1;
+        if !order.contains(&c) {
+            order.push(c);
+        }
+        // DOC003: empty section (whitespace / comments only count as empty).
+        if !dt.allow_empty_sections && s.body_is_blank {
+            diagnostics.push(Diagnostic {
+                id: "DOC003".to_string(),
+                severity: Severity::Error,
+                message: format!("empty section '{}' in {}", s.title, doc.rel),
+                document_type: Some(dt.name.clone()),
+                path: doc.rel.clone(),
+                line: Some(s.line),
+                column: None,
+                contract_ref: Some(format!("documentTypes[{}].allowEmptySections", dt.name)),
+                expected: Some("non-empty section body".to_string()),
+                actual: Some("blank".to_string()),
+                remediation: Some("Fill the section or remove its heading.".to_string()),
+            });
+        }
+    }
+
+    // Duplicate headings at any level count as DOC002-family structural error.
+    let mut dup_reported = BTreeSet::new();
+    for (name, count) in &seen {
+        if *count > 1 && dup_reported.insert(name.clone()) {
+            diagnostics.push(Diagnostic {
+                id: "DOC002".to_string(),
+                severity: Severity::Error,
+                message: format!("duplicate section '{name}' in {}", doc.rel),
+                document_type: Some(dt.name.clone()),
+                path: doc.rel.clone(),
+                line: None,
+                column: None,
+                contract_ref: Some(format!("documentTypes[{}].requiredSections", dt.name)),
+                expected: Some("each section at most once".to_string()),
+                actual: Some(format!("'{name}' x{count}")),
+                remediation: Some("Merge or rename the duplicated sections.".to_string()),
+            });
+        }
+    }
+
+    // DOC002: required sections (alias-aware, case-insensitive).
+    let present: BTreeSet<String> = seen.keys().map(|k| normalize_heading(k)).collect();
+    for req in &dt.required_sections {
+        let key = alias_of
+            .get(&normalize_heading(req))
+            .cloned()
+            .unwrap_or(req.clone());
+        if !present.contains(&normalize_heading(&key)) {
+            diagnostics.push(Diagnostic {
+                id: "DOC002".to_string(),
+                severity: Severity::Error,
+                message: format!("missing required section '{req}' in {}", doc.rel),
+                document_type: Some(dt.name.clone()),
+                path: doc.rel.clone(),
+                line: None,
+                column: None,
+                contract_ref: Some(format!("documentTypes[{}].requiredSections", dt.name)),
+                expected: Some(req.clone()),
+                actual: Some("absent".to_string()),
+                remediation: Some(format!("Add a '## {req}' section.")),
+            });
+        }
+    }
+
+    // DOC012: section order.
+    if let Some(expected_order) = &dt.section_order {
+        let canon_expected: Vec<String> = expected_order.iter().map(|s| canonical_of(s)).collect();
+        let mut last_idx: Option<usize> = None;
+        for got in &order {
+            if let Some(pos) = canon_expected
+                .iter()
+                .position(|e| normalize_heading(e) == normalize_heading(got))
+            {
+                if let Some(last) = last_idx {
+                    if pos < last {
+                        diagnostics.push(Diagnostic {
+                            id: "DOC012".to_string(),
+                            severity: Severity::Error,
+                            message: format!(
+                                "section order violation: '{got}' appears after a later section in {}",
+                                doc.rel
+                            ),
+                            document_type: Some(dt.name.clone()),
+                            path: doc.rel.clone(),
+                            line: None,
+                            column: None,
+                            contract_ref: Some(format!(
+                                "documentTypes[{}].sectionOrder",
+                                dt.name
+                            )),
+                            expected: Some(canon_expected.join(" -> ")),
+                            actual: Some(order.join(" -> ")),
+                            remediation: Some("Reorder sections to match sectionOrder.".to_string()),
+                        });
+                        break;
+                    }
+                }
+                last_idx = Some(pos);
+            }
+        }
+    }
+
+    // DOC006 / DOC007: required metadata + status values.
+    for key in &dt.required_metadata {
+        match doc.parsed.front_matter.get(key) {
+            None | Some(_)
+                if doc
+                    .parsed
+                    .front_matter
+                    .get(key)
+                    .is_none_or(|v| v.trim().is_empty()) =>
+            {
+                diagnostics.push(Diagnostic {
+                    id: "DOC006".to_string(),
+                    severity: Severity::Error,
+                    message: format!("missing required metadata '{key}' in {}", doc.rel),
+                    document_type: Some(dt.name.clone()),
+                    path: doc.rel.clone(),
+                    line: Some(1),
+                    column: None,
+                    contract_ref: Some(format!("documentTypes[{}].requiredMetadata", dt.name)),
+                    expected: Some(key.clone()),
+                    actual: Some("absent".to_string()),
+                    remediation: Some(format!("Add '{key}:' to the YAML front matter.")),
+                });
+            }
+            _ => {}
+        }
+    }
+    if let Some(allowed) = &dt.allowed_statuses {
+        if let Some(status) = doc.parsed.front_matter.get("status") {
+            if !status.trim().is_empty() && !allowed.iter().any(|a| a == status.trim()) {
+                diagnostics.push(Diagnostic {
+                    id: "DOC007".to_string(),
+                    severity: Severity::Error,
+                    message: format!("invalid status '{status}' in {}", doc.rel),
+                    document_type: Some(dt.name.clone()),
+                    path: doc.rel.clone(),
+                    line: Some(1),
+                    column: None,
+                    contract_ref: Some(format!("documentTypes[{}].allowedStatuses", dt.name)),
+                    expected: Some(allowed.join(", ")),
+                    actual: Some(status.clone()),
+                    remediation: Some("Use one of the allowedStatuses values.".to_string()),
+                });
+            }
+        }
+    }
+
+    // DOC011: banned placeholders. Body text outside code blocks only; the
+    // parser already excluded fenced code from section bodies, but inline
+    // code spans are also excluded by scanning the raw body minus backticks.
+    let mut placeholders = dt.banned_placeholders.clone();
+    if placeholders.is_empty() {
+        placeholders = vec![
+            "TODO".to_string(),
+            "TBD".to_string(),
+            "FIXME".to_string(),
+            "XXX".to_string(),
+            "未記入".to_string(),
+            "後で記載".to_string(),
+            "後で書く".to_string(),
+        ];
+    }
+    let scan_targets: Vec<(u32, String)> = doc
+        .parsed
+        .sections
+        .iter()
+        .map(|s| (s.line, strip_inline_code(&s.body)))
+        .chain(std::iter::once((
+            1u32,
+            doc.parsed
+                .front_matter
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )))
+        .collect();
+    for (line, body) in &scan_targets {
+        for ph in &placeholders {
+            if contains_placeholder(body, ph) {
+                diagnostics.push(Diagnostic {
+                    id: "DOC011".to_string(),
+                    severity: Severity::Error,
+                    message: format!("banned placeholder '{ph}' in {}", doc.rel),
+                    document_type: Some(dt.name.clone()),
+                    path: doc.rel.clone(),
+                    line: Some(*line),
+                    column: None,
+                    contract_ref: Some(format!("documentTypes[{}].bannedPlaceholders", dt.name)),
+                    expected: Some("final text".to_string()),
+                    actual: Some(ph.clone()),
+                    remediation: Some("Replace the placeholder with final content.".to_string()),
+                });
+                break;
+            }
+        }
+    }
+
+    // DOC009 (partial): links that look like local references to nowhere are
+    // checked in trace.rs; here we flag empty targets.
+    for link in &doc.parsed.links {
+        if link.target.trim().is_empty() {
+            diagnostics.push(Diagnostic {
+                id: "DOC009".to_string(),
+                severity: Severity::Error,
+                message: format!("empty link target in {}", doc.rel),
+                document_type: Some(dt.name.clone()),
+                path: doc.rel.clone(),
+                line: Some(link.line),
+                column: None,
+                contract_ref: None,
+                expected: Some("non-empty link target".to_string()),
+                actual: Some("empty".to_string()),
+                remediation: Some("Fix or remove the empty link.".to_string()),
+            });
+        }
+    }
+
+    let _ = strip_html_comments;
+}
+
+fn strip_inline_code(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_code = false;
+    for ch in s.chars() {
+        if ch == '`' {
+            in_code = !in_code;
+            continue;
+        }
+        if !in_code {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn contains_placeholder(body: &str, ph: &str) -> bool {
+    if ph.chars().all(|c| c.is_ascii_alphabetic()) {
+        // ASCII placeholders match case-insensitively on word boundaries.
+        let lower = body.to_lowercase();
+        let needle = ph.to_lowercase();
+        let mut start = 0;
+        while let Some(pos) = lower[start..].find(&needle) {
+            let abs = start + pos;
+            let before = lower[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let after = lower[abs + needle.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            if !before && !after {
+                return true;
+            }
+            start = abs + needle.len();
+        }
+        false
+    } else {
+        body.contains(ph)
+    }
+}

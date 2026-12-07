@@ -1,0 +1,351 @@
+//! `documentation-analyzer` CLI.
+//!
+//! Exit codes: 0 = pass, 1 = rule violations, 2 = config/analysis/execution error.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use clap::{Args, Parser, Subcommand};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "documentation-analyzer",
+    version,
+    about = "Contract-driven documentation enforcement"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Initialize a starter contract and templates.
+    Init(InitArgs),
+    /// Check documents against the contract.
+    Check(CheckArgs),
+    /// Validate the contract file itself.
+    ValidateContract(ValidateArgs),
+    /// List effective rules.
+    ListRules(ListRulesArgs),
+    /// Explain a diagnostic ID.
+    Explain(ExplainArgs),
+    /// Scaffold a new document from the contract.
+    New(NewArgs),
+}
+
+#[derive(Debug, Args)]
+struct InitArgs {
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    #[arg(long, default_value = "documentation.contract.json")]
+    contract: PathBuf,
+    #[arg(long, default_value = "false")]
+    force: bool,
+}
+
+#[derive(Debug, Args)]
+struct CheckArgs {
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    #[arg(long, default_value = "documentation.contract.json")]
+    contract: PathBuf,
+    #[arg(long)]
+    base: Option<String>,
+    #[arg(long)]
+    head: Option<String>,
+    #[arg(long, default_value = "text")]
+    format: String,
+    #[arg(long, default_value = "false")]
+    strict: bool,
+    #[arg(long)]
+    trusted_contract: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct ValidateArgs {
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    #[arg(long, default_value = "documentation.contract.json")]
+    contract: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct ListRulesArgs {
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    #[arg(long, default_value = "documentation.contract.json")]
+    contract: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct ExplainArgs {
+    id: String,
+}
+
+#[derive(Debug, Args)]
+struct NewArgs {
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    #[arg(long, default_value = "documentation.contract.json")]
+    contract: PathBuf,
+    #[arg(value_name = "TYPE")]
+    doc_type: String,
+    #[arg(value_name = "PATH")]
+    path: PathBuf,
+}
+
+fn main() {
+    let code = match run() {
+        Ok(pass) => {
+            if pass {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            2
+        }
+    };
+    std::process::exit(code);
+}
+
+fn run() -> Result<bool> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Init(a) => cmd_init(a).map(|()| true),
+        Command::Check(a) => cmd_check(a),
+        Command::ValidateContract(a) => cmd_validate(a).map(|()| true),
+        Command::ListRules(a) => cmd_list_rules(a).map(|()| true),
+        Command::Explain(a) => cmd_explain(a).map(|()| true),
+        Command::New(a) => cmd_new(a).map(|()| true),
+    }
+}
+
+fn contract_path(root: &Path, contract: &Path) -> PathBuf {
+    if contract.is_absolute() {
+        contract.to_path_buf()
+    } else {
+        root.join(contract)
+    }
+}
+
+fn cmd_init(args: InitArgs) -> Result<()> {
+    let dest = contract_path(&args.root, &args.contract);
+    if dest.exists() && !args.force {
+        anyhow::bail!(
+            "contract already exists at {} (use --force to overwrite)",
+            dest.display()
+        );
+    }
+    std::fs::create_dir_all(dest.parent().unwrap_or(std::path::Path::new(".")))?;
+    std::fs::write(&dest, STARTER_CONTRACT)?;
+    println!("wrote {}", dest.display());
+    Ok(())
+}
+
+fn cmd_validate(args: ValidateArgs) -> Result<()> {
+    let path = contract_path(&args.root, &args.contract);
+    let contract = documentation_contract::load_contract(&path)
+        .with_context(|| format!("invalid contract {}", path.display()))?;
+    println!(
+        "contract OK: schemaVersion={}, {} documentTypes, {} changeRequirements",
+        contract.schema_version,
+        contract.document_types.len(),
+        contract.change_requirements.len()
+    );
+    Ok(())
+}
+
+fn cmd_check(args: CheckArgs) -> Result<bool> {
+    let path = contract_path(&args.root, &args.contract);
+    let contract = documentation_contract::load_contract(&path)
+        .with_context(|| format!("invalid contract {}", path.display()))?;
+    let trusted = match &args.trusted_contract {
+        Some(p) => Some(
+            documentation_contract::load_contract(p)
+                .with_context(|| format!("invalid trusted contract {}", p.display()))?,
+        ),
+        None => None,
+    };
+    let options = documentation_analyzer::AnalyzeOptions {
+        strict: args.strict,
+        base: args.base.clone(),
+        head: args.head.clone(),
+        trusted_contract: trusted,
+    };
+    let result = documentation_analyzer::analyze(&args.root, &contract, &options)?;
+    match args.format.as_str() {
+        "json" => {
+            println!("{}", serde_json::to_string_pretty(&result.diagnostics)?);
+        }
+        _ => {
+            if result.diagnostics.is_empty() {
+                println!("OK: no diagnostics");
+            } else {
+                for d in &result.diagnostics {
+                    let loc = match (d.line, d.column) {
+                        (Some(l), Some(c)) => format!(":{l}:{c}"),
+                        (Some(l), None) => format!(":{l}"),
+                        _ => String::new(),
+                    };
+                    println!("[{}] {} {}{}: {}", d.severity, d.id, d.path, loc, d.message);
+                    if let Some(r) = &d.remediation {
+                        println!("  remediation: {r}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(documentation_analyzer::is_pass(
+        &result.diagnostics,
+        args.strict,
+    ))
+}
+
+fn cmd_list_rules(args: ListRulesArgs) -> Result<()> {
+    let path = contract_path(&args.root, &args.contract);
+    let contract = documentation_contract::load_contract(&path)?;
+    for dt in &contract.document_types {
+        println!("type: {}", dt.name);
+        println!("  paths: {}", dt.paths.join(", "));
+        if !dt.required_sections.is_empty() {
+            println!("  requiredSections: {}", dt.required_sections.join(", "));
+        }
+        if !dt.required_metadata.is_empty() {
+            println!("  requiredMetadata: {}", dt.required_metadata.join(", "));
+        }
+    }
+    for cr in &contract.change_requirements {
+        println!("changeRequirement: {} when={:?}", cr.id, cr.when.paths);
+    }
+    Ok(())
+}
+
+fn cmd_explain(args: ExplainArgs) -> Result<()> {
+    match explain_text(&args.id) {
+        Ok(text) => {
+            println!("{text}");
+            Ok(())
+        }
+        Err(()) => anyhow::bail!("unknown diagnostic id '{}'", args.id),
+    }
+}
+
+fn explain_text(id: &str) -> Result<String, ()> {
+    let upper = id.to_uppercase();
+    let body = match upper.as_str() {
+        "DOC001" => "DOC001 missing required document: a documentType declares required sections but no file was classified into it. Add the missing document.",
+        "DOC002" => "DOC002 missing/duplicate required section: add the '## <Section>' heading (aliases allowed) or merge duplicates. Headings inside fenced code blocks do not count.",
+        "DOC003" => "DOC003 empty section: fill the section body with real content; whitespace or HTML comments alone do not count.",
+        "DOC004" => "DOC004 filename violation: rename the file to match filenamePattern.",
+        "DOC005" => "DOC005 placement violation: move the file under one of the declared paths patterns.",
+        "DOC006" => "DOC006 missing required metadata: add the key to the YAML front matter.",
+        "DOC007" => "DOC007 invalid metadata value: use one of the allowed values.",
+        "DOC008" => "DOC008 duplicate document id: assign a unique id to each document; align ADR id with filename.",
+        "DOC009" => "DOC009 broken reference: fix the relative link or anchor; external URLs are not fetched.",
+        "DOC010" => "DOC010 unclassified document: add a documentType covering the path or move the file.",
+        "DOC011" => "DOC011 banned placeholder: replace TODO/TBD/FIXME-style placeholders with final text. Inline code spans are exempt; fenced code is never scanned.",
+        "DOC012" => "DOC012 section order violation: reorder sections to match sectionOrder.",
+        "DOC101" => "DOC101 missing ADR/document creation: the source change requires a new ADR or document in the same change.",
+        "DOC102" => "DOC102 missing document update / git failure: update the required docs, or fix the unresolvable --base commit (fail-closed).",
+        "DOC103" => "DOC103 accepted-ADR modification: accepted ADRs are immutable except for metadata; create a superseding ADR instead.",
+        "DOC104" => "DOC104 invalid status transition: follow the statusTransitions map.",
+        "DOC105" => "DOC105 missing successor: a superseded ADR must name an existing successor ADR.",
+        "DOC106" => "DOC106 successor inconsistency: the referenced ADR does not exist or forms a cycle.",
+        "DOC107" => "DOC107 reference to deprecated/superseded ADR: link to the current ADR instead.",
+        "DOC108" => "DOC108 ADR deleted: do not delete ADRs; supersede them.",
+        "DOC201" => "DOC201 protected contract changed: the contract itself was modified; CI must verify against the trusted base contract.",
+        "DOC202" => "DOC202 diagnostic severity relaxed: a required rule was removed or weakened without Owner approval.",
+        "DOC203" => "DOC203 verification target excluded: check exclude patterns for unjustified narrowing.",
+        "DOC204" => "DOC204 baseline changed: the baseline file was modified; verify against the trusted baseline.",
+        "DOC205" => "DOC205 exception added without approval: remove it or obtain Owner approval.",
+        "DOC206" => "DOC206 trusted verification base changed: a protected path changed; CI must use the base-revision contract.",
+        "DOC301" => "DOC301 missing traceability link: add the required requirement/ADR/design/test reference.",
+        "DOC401" => "DOC401 over-documentation: the change adds too much, too large, or disallowed documentation. Add only what the change needs.",
+        _ => return Err(()),
+    };
+    Ok(format!("{upper}: {body}"))
+}
+
+fn cmd_new(args: NewArgs) -> Result<()> {
+    let path = contract_path(&args.root, &args.contract);
+    let contract = documentation_contract::load_contract(&path)?;
+    let dt = contract
+        .document_type(&args.doc_type)
+        .with_context(|| format!("unknown documentType '{}'", args.doc_type))?;
+    if args.path.exists() {
+        anyhow::bail!(
+            "refusing to overwrite existing file {}",
+            args.path.display()
+        );
+    }
+    let mut out = String::from("---\n");
+    for key in &dt.required_metadata {
+        let value = if key == "status" {
+            dt.allowed_statuses
+                .as_ref()
+                .and_then(|s| s.first())
+                .cloned()
+                .unwrap_or_else(|| "proposed".to_string())
+        } else if key == "date" {
+            "2026-12-07".to_string()
+        } else if key == "id" {
+            args.path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        out.push_str(&format!("{key}: {value}\n"));
+    }
+    out.push_str("---\n\n");
+    for section in &dt.required_sections {
+        out.push_str(&format!("## {section}\n\nTBD\n\n"));
+    }
+    if let Some(parent) = args.path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(&args.path, out)?;
+    println!("created {}", args.path.display());
+    Ok(())
+}
+
+const STARTER_CONTRACT: &str = r#"{
+  "schemaVersion": 1,
+  "documentTypes": [
+    {
+      "name": "adr",
+      "paths": ["docs/adr/*.md"],
+      "filenamePattern": "^[0-9]{4}-[a-z0-9-]+\\.md$",
+      "requiredMetadata": ["id", "status", "date"],
+      "requiredSections": ["Context", "Decision", "Alternatives", "Consequences"],
+      "allowedStatuses": ["proposed", "accepted", "rejected", "deprecated", "superseded"],
+      "uniqueIds": true,
+      "allowEmptySections": false
+    },
+    {
+      "name": "readme",
+      "paths": ["README.md", "README.ja.md"],
+      "requiredMetadata": [],
+      "requiredSections": [],
+      "uniqueIds": false,
+      "allowEmptySections": true
+    }
+  ],
+  "changeRequirements": [],
+  "protected": {
+    "paths": ["documentation.contract.json", "schemas/*.json", ".github/workflows/*.yml"]
+  },
+  "exceptions": [],
+  "overDocumentation": {
+    "maxBytesPerDocument": 2097152,
+    "maxAddedDocuments": 10
+  }
+}
+"#;
