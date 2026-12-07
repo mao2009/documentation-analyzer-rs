@@ -103,6 +103,11 @@ struct NewArgs {
     doc_type: String,
     #[arg(value_name = "PATH")]
     path: PathBuf,
+    /// Front-matter date value (YYYY-MM-DD). When absent the date key is
+    /// omitted so a missing date surfaces honestly as DOC006 instead of a
+    /// fabricated value.
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    date: Option<String>,
 }
 
 fn main() {
@@ -253,7 +258,7 @@ fn explain_text(id: &str) -> Result<String, ()> {
         "DOC003" => "DOC003 empty section: fill the section body with real content; whitespace or HTML comments alone do not count.",
         "DOC004" => "DOC004 filename violation: rename the file to match filenamePattern.",
         "DOC005" => "DOC005 (planned; not yet emitted) placement violation. Reserved for required-placement rules beyond paths classification.",
-        "DOC006" => "DOC006 missing required metadata: add the key to the YAML front matter.",
+        "DOC006" => "DOC006 missing required metadata: add the key to the YAML front matter. A value of \"-\" is an unfilled template marker, not real content: replace it with the actual value before requesting review.",
         "DOC007" => "DOC007 invalid metadata value: use one of the allowed values.",
         "DOC008" => "DOC008 duplicate document id: assign a unique id to each document; align ADR id with filename.",
         "DOC009" => "DOC009 broken reference: fix the relative link or anchor; external URLs are not fetched.",
@@ -287,33 +292,45 @@ fn cmd_new(args: NewArgs) -> Result<()> {
     let dt = contract
         .document_type(&args.doc_type)
         .with_context(|| format!("unknown documentType '{}'", args.doc_type))?;
-    if args.path.exists() {
-        anyhow::bail!(
-            "refusing to overwrite existing file {}",
-            args.path.display()
-        );
+    if let Some(date) = &args.date {
+        if !is_valid_date(date) {
+            anyhow::bail!("invalid --date '{date}': expected YYYY-MM-DD");
+        }
+    }
+    let dest = resolve_new_dest(&args.root, &args.path)?;
+    if dest.exists() {
+        anyhow::bail!("refusing to overwrite existing file {}", dest.display());
     }
     let mut out = String::from("---\n");
     for key in &dt.required_metadata {
-        let value = if key == "status" {
-            dt.allowed_statuses
-                .as_ref()
-                .and_then(|s| s.first())
-                .cloned()
-                .unwrap_or_else(|| "proposed".to_string())
+        let value: Option<String> = if key == "status" {
+            Some(
+                dt.allowed_statuses
+                    .as_ref()
+                    .and_then(|s| s.first())
+                    .cloned()
+                    .unwrap_or_else(|| "proposed".to_string()),
+            )
         } else if key == "date" {
-            "2026-12-07".to_string()
+            // No fabricated default: without --date the key is omitted so
+            // the gap surfaces honestly as DOC006.
+            args.date.clone()
         } else if key == "id" {
-            args.path
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default()
+            Some(
+                args.path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+            )
         } else {
             // Non-empty stub so required-metadata checks pass; the author
             // replaces it with real content (never a banned placeholder).
-            "-".to_string()
+            // See DOC006 help: "-" is an unfilled template marker.
+            Some("-".to_string())
         };
-        out.push_str(&format!("{key}: {value}\n"));
+        if let Some(value) = value {
+            out.push_str(&format!("{}: {}\n", key, yaml_escape(&value)));
+        }
     }
     out.push_str("---\n\n");
     for section in &dt.required_sections {
@@ -324,14 +341,152 @@ fn cmd_new(args: NewArgs) -> Result<()> {
             section.to_lowercase()
         ));
     }
-    if let Some(parent) = args.path.parent() {
+    if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
-    std::fs::write(&args.path, out)?;
-    println!("created {}", args.path.display());
+    std::fs::write(&dest, out)?;
+    println!("created {}", dest.display());
     Ok(())
+}
+
+/// True when `s` matches `^\d{4}-\d{2}-\d{2}$`.
+fn is_valid_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    for (i, c) in b.iter().enumerate() {
+        if i == 4 || i == 7 {
+            continue;
+        }
+        if !c.is_ascii_digit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Quote a front-matter scalar when it would otherwise parse ambiguously:
+/// values containing `:`, `#`, `"`, `'`, newlines, or leading/trailing
+/// spaces are wrapped in double quotes with `\`, `"`, newlines, and
+/// carriage returns escaped.
+fn yaml_escape(value: &str) -> String {
+    let needs_quotes = value.is_empty()
+        || value.contains(':')
+        || value.contains('#')
+        || value.contains('"')
+        || value.contains('\'')
+        || value.contains('\n')
+        || value.contains('\r')
+        || value.starts_with(' ')
+        || value.starts_with('\t')
+        || value.ends_with(' ')
+        || value.ends_with('\t');
+    if !needs_quotes {
+        return value.to_string();
+    }
+    let mut q = String::with_capacity(value.len() + 2);
+    q.push('"');
+    for c in value.chars() {
+        match c {
+            '\\' => q.push_str("\\\\"),
+            '"' => q.push_str("\\\""),
+            '\n' => q.push_str("\\n"),
+            '\r' => q.push_str("\\r"),
+            _ => q.push(c),
+        }
+    }
+    q.push('"');
+    q
+}
+
+/// Resolve a `new` target under `--root` and refuse escapes.
+///
+/// Absolute targets must already sit under the (absolutized) root;
+/// relative targets are joined onto the root and lexically normalized so
+/// `..` cannot escape. Every existing ancestor strictly below the root
+/// is checked with `symlink_metadata` so a scaffold can never be written
+/// through a symlinked parent directory.
+fn resolve_new_dest(root: &Path, raw: &Path) -> Result<PathBuf> {
+    let cwd = std::env::current_dir().context("cannot determine current directory")?;
+    let abs_root = if root.is_absolute() {
+        normalize_path(root)
+    } else {
+        normalize_path(&cwd.join(root))
+    };
+    let dest = if raw.is_absolute() {
+        normalize_path(raw)
+    } else {
+        normalize_path(&abs_root.join(raw))
+    };
+    if dest != abs_root && !dest.starts_with(&abs_root) {
+        anyhow::bail!(
+            "refusing to write outside --root: {} is not under {}",
+            raw.display(),
+            root.display()
+        );
+    }
+    if dest == abs_root {
+        anyhow::bail!(
+            "refusing to write: {} resolves to --root itself",
+            raw.display()
+        );
+    }
+    // Refuse symlink parents below the root (the root itself is the
+    // caller's explicit anchor, e.g. a /tmp symlink on macOS, and is
+    // exempt). Only existing ancestors can be symlinks.
+    if let Some(parent) = dest.parent() {
+        let mut anc = parent;
+        loop {
+            if anc == abs_root {
+                break;
+            }
+            match std::fs::symlink_metadata(anc) {
+                Ok(md) if md.file_type().is_symlink() => {
+                    anyhow::bail!(
+                        "refusing to write through symlinked directory {}",
+                        anc.display()
+                    );
+                }
+                _ => {}
+            }
+            match anc.parent() {
+                Some(p) if p != anc => anc = p,
+                _ => break,
+            }
+            if !anc.starts_with(&abs_root) {
+                break;
+            }
+        }
+    }
+    Ok(dest)
+}
+
+/// Lexically normalize a path, resolving `.` and `..` without touching
+/// the filesystem.
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Pop a normal component; otherwise preserve `..` so the
+                // escape check below can reject it.
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            _ => out.push(comp.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
 }
 
 fn cmd_graph(args: GraphArgs) -> Result<()> {
