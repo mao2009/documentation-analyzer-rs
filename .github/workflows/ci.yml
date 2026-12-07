@@ -34,3 +34,15 @@ jobs:
       - run: cargo build --workspace
       - run: ./target/debug/documentation-analyzer validate-contract --root . --contract documentation.contract.json
       - run: ./target/debug/documentation-analyzer check --root . --contract documentation.contract.json --format text
+      # Merge gating must not trust the candidate contract alone: compare
+      # the worktree contract against the base-revision contract. A
+      # worktree-only pass is not approval. When the base has no contract
+      # yet (first introduction), introduction itself requires Owner review.
+      - name: trusted-contract check
+        run: |
+          if git cat-file -e 'origin/main:documentation.contract.json' 2>/dev/null; then
+            git show 'origin/main:documentation.contract.json' > /tmp/trusted-contract.json
+            ./target/debug/documentation-analyzer check --root . --contract documentation.contract.json --base origin/main --trusted-contract /tmp/trusted-contract.json --format text
+          else
+            echo 'No trusted contract at origin/main; worktree-only check above applies. Contract introduction requires Owner review.'
+          fi

@@ -225,6 +225,14 @@ pub fn analyze(
         Vec::new()
     };
 
+    // Trusted-contract comparison is NOT gated on a non-empty diff: an
+    // empty worktree diff means worktree == base, not candidate ==
+    // trusted. The trusted file is caller-supplied; skipping on empty
+    // would silently pass a relaxed candidate on a clean tree.
+    if let Some(trusted) = &options.trusted_contract {
+        evasion::check_against_trusted(root, trusted, contract, &changes, &mut diagnostics);
+    }
+
     if !changes.is_empty() {
         // Content-aware entry point: enables whitespace-only evasion
         // detection (fail-soft inside). `base` mirrors compute_changes'
@@ -247,12 +255,10 @@ pub fn analyze(
             &mut diagnostics,
         );
         overdoc::check_added_budget(contract, &changes, &mut diagnostics);
-        if let Some(trusted) = &options.trusted_contract {
-            evasion::check_against_trusted(root, trusted, contract, &changes, &mut diagnostics);
-        } else {
-            // No trusted contract: any protected-path touch is fail-closed
-            // (DOC206 error). With a trusted contract the precise
-            // DOC201/DOC202/DOC205/DOC206 diff above decides.
+        // Without a trusted contract, any protected-path touch is
+        // fail-closed (DOC206 error). With one, the comparison above
+        // (which runs even on an empty diff) decides.
+        if options.trusted_contract.is_none() {
             evasion::check_baseline_and_exceptions(root, contract, &changes, &mut diagnostics);
         }
     } else if options.base.is_some() {

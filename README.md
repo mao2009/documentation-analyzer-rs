@@ -140,6 +140,19 @@ followed. `..` and absolute patterns rejected. Files over 2 MiB are refused.
 Candidate-branch contracts are never trusted in CI: pass `--trusted-contract`
 loaded from the merge base. See `docs/adr/` for trust-boundary decisions.
 
+Trust limits (enforced, not just documented):
+
+- A worktree-only pass (`check` without `--base`/`--trusted-contract`)
+enforces the candidate contract against the candidate tree and cannot
+detect contract relaxation. Merge gating MUST run
+`check --base <merge-base> --trusted-contract <contract from git show <base>:documentation.contract.json>`.
+- An empty `--base` diff does NOT skip trusted-contract comparison: empty
+means worktree == base, not candidate == trusted. Always derive
+`--trusted-contract` from the same base passed as `--base`.
+- Any added `documentType` is DOC202 under trusted comparison: first-match
+classification means a new type can re-route files or swallow DOC010.
+Contract changes (including additions) require Owner approval.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
