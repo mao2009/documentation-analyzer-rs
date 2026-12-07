@@ -33,8 +33,9 @@ pub fn is_whitespace_only_change(base: &str, head: &str) -> bool {
 
 /// Read-only fetch of a path's content at `base` via
 /// [`git::show_blob`](crate::git::show_blob) (argument vector, no shell).
-/// Returns `None` when the blob is unreadable (e.g. new file) so callers
-/// can fail soft.
+/// `base` should be the pinned commit SHA the diff was computed against so
+/// every blob in one analysis shares a single snapshot. Returns `None` when
+/// the blob is unreadable (e.g. new file) so callers can fail soft.
 fn base_content(root: &Path, base: &str, path: &str) -> Option<String> {
     crate::git::show_blob(root, base, path)
 }
@@ -52,11 +53,13 @@ pub fn check_change_requirements(
 /// Change-obligation check with whitespace-only evasion detection.
 ///
 /// `root` is the worktree root and `base` the base commit (or revision) the
-/// diff was computed against. For each Modified doc change that satisfies a
-/// requirement, the base blob (`git show <base>:<path>`) is compared against
-/// the worktree file; a whitespace-only delta emits a DOC102 warning.
-/// Unreadable base content (new file) or unreadable worktree content is
-/// skipped fail-soft.
+/// diff was computed against. The revision is pinned to its commit SHA once
+/// so every base-blob fetch in this call shares the same snapshot as
+/// [`crate::git::compute_changes`]. For each Modified doc change that
+/// satisfies a requirement, the base blob (`git show <base-sha>:<path>`) is
+/// compared against the worktree file; a whitespace-only delta emits a
+/// DOC102 error. Unreadable base content (new file) or unreadable worktree
+/// content is skipped fail-soft.
 pub fn check_change_requirements_with_content(
     root: &Path,
     base: &str,
@@ -74,6 +77,9 @@ fn check_inner(
     content_ctx: Option<(&Path, &str)>,
 ) {
     // DOC108: a deleted file that matches a documentType paths pattern.
+    // Under `git diff --no-renames` a rename surfaces as an Added +
+    // Deleted pair, so the delete side still fires DOC108 here while the
+    // added side can satisfy obligations below.
     for c in changes {
         if c.status != ChangeStatus::Deleted {
             continue;
@@ -127,13 +133,16 @@ fn check_inner(
         };
         if !satisfying.is_empty() {
             // Whitespace-only evasion: the satisfying doc edit carries no
-            // token change relative to base.
+            // token change relative to base. The base revision is pinned
+            // once so all fetches share one snapshot.
             if let Some((root, base)) = content_ctx {
+                let pinned =
+                    crate::git::resolve_base(root, base).unwrap_or_else(|_| base.to_string());
                 for c in &satisfying {
                     if c.status != ChangeStatus::Modified {
                         continue;
                     }
-                    let Some(base_text) = base_content(root, base, &c.path) else {
+                    let Some(base_text) = base_content(root, &pinned, &c.path) else {
                         continue;
                     };
                     let Ok(head_text) = std::fs::read_to_string(root.join(&c.path)) else {
@@ -345,6 +354,20 @@ mod tests {
             .unwrap_or(false)
     }
 
+    fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .arg("-c")
+            .arg("core.quotepath=false")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+    }
+
     #[test]
     fn whitespace_only_edit_emits_doc102_error() {
         if !git_available() {
@@ -444,6 +467,206 @@ mod tests {
         assert!(
             diags.is_empty(),
             "substantive doc edit must not warn, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn pinned_base_sha_matches_revision_name_for_whitespace_check() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        assert!(git_run(&root, &["init", "-q"]));
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/app.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("docs/guide.md"), "# Guide\n\nhello world\n").unwrap();
+        assert!(git_run(&root, &["add", "."]));
+        assert!(git_run(
+            &root,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@test",
+                "commit",
+                "-qm",
+                "init"
+            ],
+        ));
+        std::fs::write(root.join("src/app.rs"), "fn main() { println!(1); }\n").unwrap();
+        std::fs::write(root.join("docs/guide.md"), "# Guide\n\nhello   world\n").unwrap();
+
+        let head_sha = git_stdout(&root, &["rev-parse", "HEAD"]).unwrap();
+        let contract = contract_for_evasion();
+        let changes = vec![
+            FileChange {
+                path: "src/app.rs".to_string(),
+                status: ChangeStatus::Modified,
+            },
+            FileChange {
+                path: "docs/guide.md".to_string(),
+                status: ChangeStatus::Modified,
+            },
+        ];
+        let mut via_rev = Vec::new();
+        check_change_requirements_with_content(&root, "HEAD", &contract, &changes, &mut via_rev);
+        let mut via_sha = Vec::new();
+        check_change_requirements_with_content(
+            &root,
+            head_sha.as_str(),
+            &contract,
+            &changes,
+            &mut via_sha,
+        );
+        assert!(
+            via_rev
+                .iter()
+                .any(|d| d.id == "DOC102" && d.message.contains("whitespace-only")),
+            "revision-name base must flag whitespace-only, got: {via_rev:?}"
+        );
+        assert_eq!(
+            via_rev.len(),
+            via_sha.len(),
+            "pinned SHA and revision name must agree: {via_rev:?} vs {via_sha:?}"
+        );
+    }
+
+    #[test]
+    fn rename_added_plus_deleted_satisfies_obligation_and_fires_doc108() {
+        // Under --no-renames a rename is an Added + Deleted pair: the delete
+        // side must fire DOC108 while the added side satisfies the change
+        // obligation (no DOC101).
+        let contract = contract_for_evasion();
+        let changes = vec![
+            FileChange {
+                path: "src/app.rs".to_string(),
+                status: ChangeStatus::Modified,
+            },
+            FileChange {
+                path: "docs/renamed.md".to_string(),
+                status: ChangeStatus::Added,
+            },
+            FileChange {
+                path: "docs/guide.md".to_string(),
+                status: ChangeStatus::Deleted,
+            },
+        ];
+        let mut diags = Vec::new();
+        check_change_requirements(&contract, &changes, &mut diags);
+        assert!(
+            diags.iter().any(|d| d.id == "DOC108"
+                && d.severity == Severity::Error
+                && d.path == "docs/guide.md"),
+            "rename delete side must fire DOC108, got: {diags:?}"
+        );
+        assert!(
+            diags.iter().all(|d| d.id != "DOC101"),
+            "added rename destination satisfies the obligation (no DOC101), got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn rename_delete_without_added_side_still_fires_both_doc108_and_doc101() {
+        // Delete side alone cannot satisfy an added-or-modified obligation:
+        // expect DOC108 for the deleted doc plus DOC101 for the unsatisfied
+        // src trigger.
+        let contract = contract_for_evasion();
+        let changes = vec![
+            FileChange {
+                path: "src/app.rs".to_string(),
+                status: ChangeStatus::Modified,
+            },
+            FileChange {
+                path: "docs/guide.md".to_string(),
+                status: ChangeStatus::Deleted,
+            },
+        ];
+        let mut diags = Vec::new();
+        check_change_requirements(&contract, &changes, &mut diags);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.id == "DOC108" && d.path == "docs/guide.md"),
+            "expected DOC108, got: {diags:?}"
+        );
+        assert!(
+            diags.iter().any(|d| d.id == "DOC101"),
+            "expected DOC101 when only the delete side remains, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn obligation_matrix_added_modified_deleted() {
+        let contract = contract_for_evasion();
+        // Added doc satisfies.
+        let changes = vec![
+            FileChange {
+                path: "src/app.rs".to_string(),
+                status: ChangeStatus::Modified,
+            },
+            FileChange {
+                path: "docs/guide.md".to_string(),
+                status: ChangeStatus::Added,
+            },
+        ];
+        let mut diags = Vec::new();
+        check_change_requirements(&contract, &changes, &mut diags);
+        assert!(diags.is_empty(), "Added doc must satisfy, got: {diags:?}");
+
+        // Modified doc satisfies (legacy entry skips whitespace check).
+        let changes = vec![
+            FileChange {
+                path: "src/app.rs".to_string(),
+                status: ChangeStatus::Modified,
+            },
+            FileChange {
+                path: "docs/guide.md".to_string(),
+                status: ChangeStatus::Modified,
+            },
+        ];
+        let mut diags = Vec::new();
+        check_change_requirements(&contract, &changes, &mut diags);
+        assert!(
+            diags.is_empty(),
+            "Modified doc must satisfy, got: {diags:?}"
+        );
+
+        // No doc change at all => DOC101.
+        let changes = vec![FileChange {
+            path: "src/app.rs".to_string(),
+            status: ChangeStatus::Modified,
+        }];
+        let mut diags = Vec::new();
+        check_change_requirements(&contract, &changes, &mut diags);
+        assert!(
+            diags.iter().any(|d| d.id == "DOC101"),
+            "missing doc must fire DOC101, got: {diags:?}"
+        );
+
+        // Deleted trigger alone never fires an obligation (filtered out).
+        let changes = vec![FileChange {
+            path: "src/app.rs".to_string(),
+            status: ChangeStatus::Deleted,
+        }];
+        let mut diags = Vec::new();
+        check_change_requirements(&contract, &changes, &mut diags);
+        assert!(
+            diags.iter().all(|d| d.id != "DOC101" && d.id != "DOC102"),
+            "deleted trigger must not fire obligations, got: {diags:?}"
+        );
+
+        // Untracked (Added) trigger requires a doc as well.
+        let changes = vec![FileChange {
+            path: "src/new.rs".to_string(),
+            status: ChangeStatus::Added,
+        }];
+        let mut diags = Vec::new();
+        check_change_requirements(&contract, &changes, &mut diags);
+        assert!(
+            diags.iter().any(|d| d.id == "DOC101"),
+            "untracked src trigger without doc must fire DOC101, got: {diags:?}"
         );
     }
 }

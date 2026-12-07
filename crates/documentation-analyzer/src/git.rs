@@ -4,6 +4,13 @@
 //! - `--no-pager`, `-c core.quotepath=false`, `-C <root>` always.
 //! - Unknown `git` flags from the contract/CLI are never forwarded.
 //! - A missing base commit is an error (fail-closed), never a silent pass.
+//! - Snapshot consistency: `base`/`head` revisions are resolved to commit
+//!   SHAs up front and the diff runs against those pinned SHAs. When `head`
+//!   is `None` the worktree state is analyzed as-is (tracked diff plus
+//!   untracked files). When `head` is `Some`, it must equal the worktree
+//!   `HEAD` commit; otherwise analysis would read worktree files while
+//!   obligations/history compare against a different snapshot, so the call
+//!   fails closed with [`GitError::HeadMismatch`].
 
 use std::path::Path;
 use std::process::Command;
@@ -41,6 +48,10 @@ pub enum GitError {
     UnknownBase(String),
     #[error("not a git repository: {0}")]
     NotARepo(String),
+    #[error(
+        "requested head '{0}' does not match worktree HEAD '{1}': checkout the requested revision or omit --head to analyze the worktree"
+    )]
+    HeadMismatch(String, String),
 }
 
 /// Reject revision-like inputs that start with `-` so values such as
@@ -55,11 +66,21 @@ pub(crate) fn reject_flag_like(value: &str) -> Result<(), GitError> {
 }
 
 /// Read-only blob fetch: `git show <base>:<path>` (argument vector).
-/// Returns `None` when unreadable so callers can fail soft.
+/// The `base` revision is pinned to its commit SHA first so history and
+/// whitespace comparisons use the same snapshot the diff was computed
+/// against. Returns `None` when unreadable so callers can fail soft
+/// (e.g. new files have no base blob).
 pub fn show_blob(root: &Path, base: &str, path: &str) -> Option<String> {
     reject_flag_like(base).ok()?;
     reject_flag_like(path).ok()?;
-    let spec = format!("{base}:{path}");
+    // Pin to SHA: `resolve_base` runs `rev-parse --verify <base>^{commit}`.
+    // A bare SHA resolves to itself, so callers that already pass a pinned
+    // SHA pay one extra rev-parse but stay on the identical snapshot.
+    let base_sha = resolve_base(root, base).ok()?;
+    if base_sha.is_empty() {
+        return None;
+    }
+    let spec = format!("{base_sha}:{path}");
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -90,10 +111,12 @@ fn git(root: &Path, args: &[&str]) -> Result<String, GitError> {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(GitError::Command(stderr));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    String::from_utf8(output.stdout)
+        .map_err(|e| GitError::Command(format!("git output was not valid UTF-8: {e}")))
 }
 
 /// Verify `base` resolves to a commit. Used to fail closed before diffing.
+/// Returns the pinned commit SHA.
 pub fn resolve_base(root: &Path, base: &str) -> Result<String, GitError> {
     reject_flag_like(base)?;
     let out = git(
@@ -101,15 +124,93 @@ pub fn resolve_base(root: &Path, base: &str) -> Result<String, GitError> {
         &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
     )
     .map_err(|_| GitError::UnknownBase(base.to_string()))?;
-    Ok(out.trim().to_string())
+    let sha = out.trim().to_string();
+    if sha.is_empty() {
+        return Err(GitError::UnknownBase(base.to_string()));
+    }
+    Ok(sha)
+}
+
+/// Parse `git diff --name-status -z` output (`STATUS\0PATH\0...`).
+/// Fails closed on truncated or unexpected shapes instead of silently
+/// dropping entries: a non-empty payload must be NUL-terminated, every
+/// status must pair with a non-empty path, and the status code must be a
+/// known `--name-status` letter. Rename/copy statuses (`R`/`C`) are rejected
+/// because callers pass `--no-renames`, under which renames must appear as
+/// `Added` + `Deleted` pairs.
+fn parse_name_status_z(out: &str) -> Result<Vec<FileChange>, GitError> {
+    if out.is_empty() {
+        return Ok(Vec::new());
+    }
+    // `-z` NUL-terminates every record; a missing terminator means the
+    // producer was killed or the pipe was cut (partial/truncated output).
+    if !out.ends_with('\0') {
+        return Err(GitError::Command(
+            "truncated git diff output: missing trailing NUL".to_string(),
+        ));
+    }
+    let mut changes = Vec::new();
+    let mut parts = out.split('\0');
+    while let Some(status) = parts.next() {
+        if status.is_empty() {
+            // Trailing terminator from the final NUL.
+            break;
+        }
+        let path = match parts.next() {
+            Some(p) => p,
+            None => {
+                return Err(GitError::Command(
+                    "truncated git diff output: status without path".to_string(),
+                ));
+            }
+        };
+        if path.is_empty() {
+            return Err(GitError::Command(format!(
+                "truncated git diff output: empty path for status '{status}'"
+            )));
+        }
+        let code = status.chars().next().unwrap_or('\0');
+        let st = match code {
+            'A' => ChangeStatus::Added,
+            'M' => ChangeStatus::Modified,
+            'D' => ChangeStatus::Deleted,
+            // Type-change / unmerged / etc. still mean the worktree content
+            // differs from base; surface conservatively as Modified.
+            'T' | 'U' | 'X' | 'B' => ChangeStatus::Modified,
+            'R' | 'C' => {
+                return Err(GitError::Command(format!(
+                    "unexpected git diff status '{status}' with --no-renames"
+                )));
+            }
+            _ => {
+                return Err(GitError::Command(format!(
+                    "unexpected git diff status '{status}'"
+                )));
+            }
+        };
+        changes.push(FileChange {
+            path: path.to_string(),
+            status: st,
+        });
+    }
+    Ok(changes)
 }
 
 /// Compute the change list between `base` and `head` (default: worktree).
 ///
 /// - `base` must resolve; otherwise [`GitError::UnknownBase`].
+/// - Both `base` and `head` are pinned to commit SHAs up front and the diff
+///   runs against those SHAs so ADR history, obligations, and content
+///   comparison share one snapshot.
 /// - `head=None` means the current worktree including staged changes
-///   (`git diff base --name-status -z`) plus untracked files (via
+///   (`git diff <base-sha> --name-status -z`) plus untracked files (via
 ///   `git ls-files --others --exclude-standard -z`, reported as Added).
+///   An untracked-listing failure is an error (fail-closed), never a silent
+///   drop of new files.
+/// - `head=Some(h)` is a commit-to-commit diff (`git diff <base-sha>
+///   <head-sha>`). Because analysis still reads worktree files, `h` must
+///   resolve to the same commit as the worktree `HEAD` (via
+///   `git rev-parse HEAD`); a mismatch is [`GitError::HeadMismatch`].
 pub fn compute_changes(
     root: &Path,
     base: Option<&str>,
@@ -117,6 +218,33 @@ pub fn compute_changes(
 ) -> Result<Vec<FileChange>, GitError> {
     let base = base.unwrap_or("HEAD");
     let base_sha = resolve_base(root, base)?;
+    let head_sha: Option<String> = if let Some(h) = head {
+        // Resolve head to fail closed as well.
+        reject_flag_like(h)?;
+        let out = git(root, &["rev-parse", "--verify", &format!("{h}^{{commit}}")])
+            .map_err(|_| GitError::UnknownBase(h.to_string()))?;
+        let sha = out.trim().to_string();
+        if sha.is_empty() {
+            return Err(GitError::UnknownBase(h.to_string()));
+        }
+        // Snapshot consistency: the analyzer reads worktree files, so a
+        // pinned --head naming any other commit would check obligations and
+        // history against the wrong snapshot. Fail closed.
+        let worktree_out = git(root, &["rev-parse", "HEAD"])
+            .map_err(|e| GitError::Command(format!("cannot determine worktree HEAD: {e}")))?;
+        let worktree_sha = worktree_out.trim().to_string();
+        if worktree_sha.is_empty() {
+            return Err(GitError::Command(
+                "git rev-parse HEAD produced empty output".to_string(),
+            ));
+        }
+        if sha != worktree_sha {
+            return Err(GitError::HeadMismatch(h.to_string(), worktree_sha));
+        }
+        Some(sha)
+    } else {
+        None
+    };
     let mut owned: Vec<String> = vec![
         "diff".to_string(),
         "--name-status".to_string(),
@@ -124,54 +252,36 @@ pub fn compute_changes(
         "--no-renames".to_string(),
         base_sha,
     ];
-    if let Some(h) = head {
-        // Resolve head to fail closed as well.
-        reject_flag_like(h)?;
-        git(root, &["rev-parse", "--verify", &format!("{h}^{{commit}}")])
-            .map_err(|_| GitError::UnknownBase(h.to_string()))?;
-        owned.push(h.to_string());
+    if let Some(sha) = &head_sha {
+        owned.push(sha.clone());
     }
     let arg_refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+    // Exit status is checked inside `git`; a killed process (non-zero exit
+    // with partial stdout) surfaces as Err and never parses as normal.
     let out = git(root, &arg_refs)?;
-    // -z output: STATUS\0PATH\0STATUS\0PATH\0...
-    let mut changes = Vec::new();
-    let mut parts = out.split('\0');
-    while let Some(status) = parts.next() {
-        if status.is_empty() {
-            break;
-        }
-        let path = match parts.next() {
-            Some(p) if !p.is_empty() => p,
-            _ => break,
-        };
-        let st = match status.chars().next().unwrap_or('M') {
-            'A' => ChangeStatus::Added,
-            'D' => ChangeStatus::Deleted,
-            'R' => ChangeStatus::Renamed,
-            _ => ChangeStatus::Modified,
-        };
-        changes.push(FileChange {
-            path: path.to_string(),
-            status: st,
-        });
-    }
+    // Shape is validated inside; truncation is Err, never a silent break.
+    let mut changes = parse_name_status_z(&out)?;
     // Worktree diffs (head=None) also surface untracked files as Added so
-    // new documents cannot slip past change obligations. Fail-soft: if the
-    // untracked listing fails, keep the tracked diff rather than erroring.
-    if head.is_none() {
-        if let Ok(untracked) = git(root, &["ls-files", "--others", "--exclude-standard", "-z"]) {
-            for p in untracked.split('\0') {
-                if p.is_empty() {
-                    continue;
-                }
-                if changes.iter().any(|c| c.path == p) {
-                    continue;
-                }
-                changes.push(FileChange {
-                    path: p.to_string(),
-                    status: ChangeStatus::Added,
-                });
+    // new documents cannot slip past change obligations. Fail-closed: an
+    // untracked-listing failure is an error, never a silent drop.
+    if head_sha.is_none() {
+        let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+        if !untracked.is_empty() && !untracked.ends_with('\0') {
+            return Err(GitError::Command(
+                "truncated git ls-files output: missing trailing NUL".to_string(),
+            ));
+        }
+        for p in untracked.split('\0') {
+            if p.is_empty() {
+                continue;
             }
+            if changes.iter().any(|c| c.path == p) {
+                continue;
+            }
+            changes.push(FileChange {
+                path: p.to_string(),
+                status: ChangeStatus::Added,
+            });
         }
     }
     changes.sort_by(|a, b| a.path.cmp(&b.path));
@@ -202,6 +312,20 @@ mod tests {
             .unwrap_or(false)
     }
 
+    fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .arg("-c")
+            .arg("core.quotepath=false")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+    }
+
     fn init_repo_with_commit() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
         let dir = tempfile::tempdir().ok()?;
         let root = dir.path().to_path_buf();
@@ -230,6 +354,22 @@ mod tests {
             return None;
         }
         Some((dir, root))
+    }
+
+    fn commit_all(root: &Path, msg: &str) -> bool {
+        git_run(root, &["add", "-A"])
+            && git_run(
+                root,
+                &[
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@test",
+                    "commit",
+                    "-qm",
+                    msg,
+                ],
+            )
     }
 
     #[test]
@@ -291,5 +431,185 @@ mod tests {
             "commit-range diff must not include untracked files: {changes:?}"
         );
         assert!(changes.iter().any(|c| c.path == "src/app.rs"));
+    }
+
+    #[test]
+    fn head_matching_worktree_head_succeeds() {
+        if !git_available() {
+            return;
+        }
+        let Some((_dir, root)) = init_repo_with_commit() else {
+            return;
+        };
+        std::fs::write(root.join("src/app.rs"), "fn main() { println!(2); }\n").unwrap();
+        assert!(commit_all(&root, "second"));
+        let head_sha = git_stdout(&root, &["rev-parse", "HEAD"]).unwrap();
+        let changes = compute_changes(&root, Some("HEAD~1"), Some(head_sha.as_str())).unwrap();
+        assert!(
+            changes.iter().any(|c| c.path == "src/app.rs"),
+            "expected src/app.rs in pinned range, got: {changes:?}"
+        );
+    }
+
+    #[test]
+    fn head_mismatching_worktree_head_fails_closed() {
+        if !git_available() {
+            return;
+        }
+        let Some((_dir, root)) = init_repo_with_commit() else {
+            return;
+        };
+        // Worktree sits at the second commit; asking for the first commit as
+        // --head names a different snapshot than the worktree files.
+        std::fs::write(root.join("src/app.rs"), "fn main() { println!(2); }\n").unwrap();
+        assert!(commit_all(&root, "second"));
+        let first = git_stdout(&root, &["rev-parse", "HEAD~1"]).unwrap();
+        let err = compute_changes(&root, Some("HEAD~1"), Some(first.as_str())).unwrap_err();
+        match &err {
+            GitError::HeadMismatch(requested, worktree) => {
+                assert!(requested.contains(&first) || !requested.is_empty());
+                assert!(!worktree.is_empty());
+                let msg = format!("{err}");
+                assert!(
+                    msg.contains("checkout") && msg.contains("omit --head"),
+                    "mismatch message must guide remediation, got: {msg}"
+                );
+            }
+            other => panic!("expected HeadMismatch, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn head_flag_like_is_rejected() {
+        if !git_available() {
+            return;
+        }
+        let Some((_dir, root)) = init_repo_with_commit() else {
+            return;
+        };
+        let err = compute_changes(&root, Some("HEAD"), Some("--help")).unwrap_err();
+        assert!(matches!(err, GitError::UnknownBase(_)));
+    }
+
+    #[test]
+    fn name_status_parser_rejects_truncated_shapes() {
+        // Empty is the only valid empty diff.
+        assert!(parse_name_status_z("").unwrap().is_empty());
+        // Well-formed single entries.
+        let one = parse_name_status_z("M\0src/app.rs\0").unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].path, "src/app.rs");
+        assert_eq!(one[0].status, ChangeStatus::Modified);
+        // Missing trailing NUL => killed/truncated producer.
+        assert!(parse_name_status_z("M\0src/app.rs").is_err());
+        // Status without path.
+        assert!(parse_name_status_z("A\0").is_err());
+        assert!(parse_name_status_z("M\0\0").is_err());
+        // Unknown status letter must not silently become Modified.
+        assert!(parse_name_status_z("Z\0src/app.rs\0").is_err());
+        // Rename statuses are rejected under --no-renames (callers expect
+        // Added+Deleted pairs instead).
+        assert!(parse_name_status_z("R100\0a\0b\0").is_err());
+    }
+
+    #[test]
+    fn worktree_matrix_staged_unstaged_untracked_deleted() {
+        if !git_available() {
+            return;
+        }
+        let Some((_dir, root)) = init_repo_with_commit() else {
+            return;
+        };
+        // Staged modification.
+        std::fs::write(root.join("src/app.rs"), "fn main() { staged }\n").unwrap();
+        assert!(git_run(&root, &["add", "src/app.rs"]));
+        // Unstaged modification.
+        std::fs::write(root.join("docs/guide.md"), "# Guide\n\nunstaged edit\n").unwrap();
+        // Untracked file.
+        std::fs::write(root.join("docs/extra.md"), "# Extra\n").unwrap();
+        let changes = compute_changes(&root, Some("HEAD"), None).unwrap();
+        assert!(
+            changes.iter().any(|c| c.path == "src/app.rs"),
+            "staged change missing: {changes:?}"
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.path == "docs/guide.md" && c.status == ChangeStatus::Modified),
+            "unstaged modification missing: {changes:?}"
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.path == "docs/extra.md" && c.status == ChangeStatus::Added),
+            "untracked file must be Added: {changes:?}"
+        );
+        // Staged deletion via `git rm -qf` (force: the file has local edits).
+        assert!(git_run(&root, &["rm", "-qf", "docs/guide.md"]));
+        let changes = compute_changes(&root, Some("HEAD"), None).unwrap();
+        let del = changes
+            .iter()
+            .find(|c| c.path == "docs/guide.md")
+            .unwrap_or_else(|| panic!("deleted docs/guide.md missing: {changes:?}"));
+        assert_eq!(del.status, ChangeStatus::Deleted);
+    }
+
+    #[test]
+    fn unstaged_deletion_is_reported_as_deleted() {
+        if !git_available() {
+            return;
+        }
+        let Some((_dir, root)) = init_repo_with_commit() else {
+            return;
+        };
+        std::fs::remove_file(root.join("docs/guide.md")).unwrap();
+        let changes = compute_changes(&root, Some("HEAD"), None).unwrap();
+        let del = changes
+            .iter()
+            .find(|c| c.path == "docs/guide.md")
+            .unwrap_or_else(|| panic!("unstaged deletion missing: {changes:?}"));
+        assert_eq!(del.status, ChangeStatus::Deleted);
+    }
+
+    #[test]
+    fn rename_under_no_renames_is_added_plus_deleted() {
+        if !git_available() {
+            return;
+        }
+        let Some((_dir, root)) = init_repo_with_commit() else {
+            return;
+        };
+        assert!(git_run(&root, &["mv", "docs/guide.md", "docs/renamed.md"]));
+        let changes = compute_changes(&root, Some("HEAD"), None).unwrap();
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.path == "docs/renamed.md" && c.status == ChangeStatus::Added),
+            "renamed destination must be Added: {changes:?}"
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.path == "docs/guide.md" && c.status == ChangeStatus::Deleted),
+            "renamed source must be Deleted: {changes:?}"
+        );
+        assert!(
+            !changes.iter().any(|c| c.status == ChangeStatus::Renamed),
+            "no Renamed status expected with --no-renames: {changes:?}"
+        );
+    }
+
+    #[test]
+    fn non_repo_root_fails_closed() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        // No `git init`: both the base resolution and the untracked listing
+        // would fail; the result must be Err, never an empty silent pass.
+        let err = compute_changes(&root, Some("HEAD"), None).unwrap_err();
+        let msg = format!("{err}");
+        assert!(!msg.is_empty());
     }
 }
