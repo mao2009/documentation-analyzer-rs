@@ -60,6 +60,21 @@ fn unknown_base_is_fail_closed() {
     assert!(!is_pass(&result.diagnostics, false));
 }
 
+/// Hard requirement on the `git` CLI: these tests exercise git-backed change
+/// detection (DOC103/DOC104), so a missing `git` binary must FAIL loudly
+/// instead of silently passing. Never convert this into an early `return`.
+fn require_git() {
+    let ok = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    assert!(
+        ok,
+        "git is required for this test but was not found in PATH (`git --version` failed)"
+    );
+}
+
 fn git(args: &[&str], dir: &std::path::Path) {
     let st = std::process::Command::new("git")
         .args(args)
@@ -71,13 +86,7 @@ fn git(args: &[&str], dir: &std::path::Path) {
 
 #[test]
 fn accepted_adr_body_edit_is_doc103() {
-    if std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        return;
-    }
+    require_git();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let contract_text = r#"{
@@ -155,13 +164,7 @@ fn accepted_adr_body_edit_is_doc103() {
 
 #[test]
 fn forbidden_status_transition_is_doc104() {
-    if std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        return;
-    }
+    require_git();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let contract_text = r#"{
