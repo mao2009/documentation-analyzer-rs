@@ -130,6 +130,21 @@ pub struct OverDocumentationConfig {
     pub allowed_document_types: Option<Vec<String>>,
 }
 
+/// Reject globs that could escape the repository root.
+fn reject_unsafe_pattern(where_: &str, p: &str) -> Result<(), ContractError> {
+    if p.contains("..") || p.starts_with('/') || p.starts_with("\\") {
+        return Err(ContractError::Invalid(format!(
+            "{where_} pattern '{p}' must be relative and must not contain '..'"
+        )));
+    }
+    if Path::new(p).is_absolute() {
+        return Err(ContractError::Invalid(format!(
+            "{where_} pattern '{p}' must be a relative glob"
+        )));
+    }
+    Ok(())
+}
+
 impl Contract {
     pub fn document_type(&self, name: &str) -> Option<&DocumentType> {
         self.document_types.iter().find(|d| d.name == name)
@@ -179,12 +194,7 @@ pub fn validate_contract(contract: &Contract) -> Result<(), ContractError> {
                     dt.name
                 )));
             }
-            if p.contains("..") {
-                return Err(ContractError::Invalid(format!(
-                    "documentType '{}' pattern '{p}' must not contain '..'",
-                    dt.name
-                )));
-            }
+            reject_unsafe_pattern(&format!("documentType '{}'", dt.name), p)?;
             glob::Pattern::new(p).map_err(|e| {
                 ContractError::Invalid(format!(
                     "documentType '{}' has invalid glob '{p}': {e}",
@@ -253,12 +263,13 @@ pub fn validate_contract(contract: &Contract) -> Result<(), ContractError> {
             )));
         }
         for p in cr.when.paths.iter().chain(cr.require.paths.iter()) {
-            if p.trim().is_empty() || p.contains("..") {
+            if p.trim().is_empty() {
                 return Err(ContractError::Invalid(format!(
                     "changeRequirement '{}' has invalid path pattern '{p}'",
                     cr.id
                 )));
             }
+            reject_unsafe_pattern(&format!("changeRequirement '{}'", cr.id), p)?;
             glob::Pattern::new(p).map_err(|e| {
                 ContractError::Invalid(format!(
                     "changeRequirement '{}' has invalid glob '{p}': {e}",
@@ -283,11 +294,12 @@ pub fn validate_contract(contract: &Contract) -> Result<(), ContractError> {
         }
     }
     for p in &contract.protected.paths {
-        if p.trim().is_empty() || p.contains("..") {
+        if p.trim().is_empty() {
             return Err(ContractError::Invalid(format!(
                 "protected.paths contains invalid pattern '{p}'"
             )));
         }
+        reject_unsafe_pattern("protected.paths", p)?;
         glob::Pattern::new(p)
             .map_err(|e| ContractError::Invalid(format!("invalid protected glob '{p}': {e}")))?;
     }
