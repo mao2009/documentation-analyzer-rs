@@ -56,11 +56,13 @@ pub fn check_over_documentation(
             }
         }
         if let Some(max) = cfg.max_bytes_per_document {
-            // Per classified document: read the on-disk size via fs::metadata
-            // on the document path. Exceeding the budget is a DOC401 error.
-            // Unreadable files are ignored here (missing-file handling lives
-            // in discovery/analysis); only a measured over-budget size emits.
-            if let Ok(meta) = std::fs::metadata(&doc.path) {
+            // Per classified document: read the on-disk size via
+            // symlink_metadata (never follow symlinks, mirroring
+            // discovery). Symlinks are skipped, not measured.
+            if let Ok(meta) = std::fs::symlink_metadata(&doc.path) {
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
                 let size = meta.len();
                 if size > max {
                     diagnostics.push(Diagnostic {

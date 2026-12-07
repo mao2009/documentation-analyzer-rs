@@ -59,6 +59,13 @@ documentation-analyzer explain DOC002
 ```
 
 Exit codes: `0` pass, `1` rule violations, `2` config/analysis/execution error.
+Warnings are advisory; errors fail. Evasion and protection findings
+(DOC102-whitespace/DOC206, DOC010, DOC103–DOC108) are errors by default.
+Run with `--strict` to also fail on remaining warnings.
+
+CI notes: use `fetch-depth: 0` so `--base` diffs and DOC103/DOC104 history
+checks see full history; shallow clones turn missing history into fail-closed
+DOC102 errors.
 
 ## Contract example
 
@@ -85,29 +92,38 @@ and [`documentation.contract.json`](documentation.contract.json) (this repo's ow
 
 ## Diagnostics
 
-Stable IDs, deterministic order (rule, path, line):
+Stable IDs, deterministic order (rule, path, line). Marks: ✅ enforced, 🔶 planned/reserved.
 
-| ID | Meaning |
-|----|---------|
-| DOC002 | Missing/duplicate required section |
-| DOC003 | Empty section |
-| DOC004 | Filename violation |
-| DOC006 | Missing required metadata |
-| DOC007 | Invalid metadata value |
-| DOC008 | Duplicate document id |
-| DOC009 | Broken reference/link |
-| DOC010 | Unclassified document |
-| DOC011 | Banned placeholder |
-| DOC012 | Section order violation |
-| DOC101 | Missing required document creation (diff-triggered) |
-| DOC102 | Missing required update / unresolvable git base |
-| DOC106 | Unknown successor / successor cycle |
-| DOC201 | Contract documentType removed |
-| DOC202 | Contract relaxation |
-| DOC205 | Exception list growth |
-| DOC206 | Protected path modified (re-verify with trusted contract) |
-| DOC301 | (reserved) traceability |
-| DOC401 | Over-documentation / size guard |
+| ID | Status | Meaning |
+|----|--------|---------|
+| DOC001 | 🔶 planned | Required document list (reserved for a future `requiredDocuments` field) |
+| DOC002 | ✅ | Missing/duplicate/unpermitted required section |
+| DOC003 | ✅ | Empty section |
+| DOC004 | ✅ | Filename violation |
+| DOC005 | 🔶 planned | Placement violation (beyond `paths` classification) |
+| DOC006 | ✅ | Missing required metadata / duplicate metadata key |
+| DOC007 | ✅ | Invalid metadata value (incl. duplicate front-matter keys) |
+| DOC008 | ✅ | Duplicate document id, filename/id mismatch, `idPattern` violation |
+| DOC009 | ✅ | Broken reference/link (local only; external URLs never fetched) |
+| DOC010 | ✅ error | Unclassified document under `docs/` or top-level README |
+| DOC011 | ✅ | Banned placeholder (`bannedPlaceholders: []` disables; fenced + inline code exempt) |
+| DOC012 | ✅ | Section order violation |
+| DOC101 | ✅ | Missing required document creation (diff-triggered) |
+| DOC102 | ✅ error | Missing required update, unresolvable git base, or whitespace-only satisfying edit |
+| DOC103 | ✅ | Accepted ADR body modified (enforced on `--base`/`--head` diffs; metadata-only edits allowed) |
+| DOC104 | ✅ | Invalid status transition (enforced on diffs; types without `statusTransitions` allow any) |
+| DOC105 | ✅ | Superseded ADR without existing successor |
+| DOC106 | ✅ | Unknown successor / successor cycle |
+| DOC107 | ✅ | Link to deprecated/superseded/rejected ADR |
+| DOC108 | ✅ | Classified document deleted in diff |
+| DOC201 | ✅ | Contract `documentType` removed (trusted-contract diff) |
+| DOC202 | ✅ | Contract relaxation (trusted-contract diff) |
+| DOC203 | ✅ | New `exclude` pattern (trusted-contract diff) |
+| DOC204 | 🔶 planned | Baseline protection (reserved; unexpected baseline edits surface as DOC102/DOC206 today) |
+| DOC205 | ✅ | Unapproved exception (trusted-contract diff; replacement counts, not just growth) |
+| DOC206 | ✅ error | Protected path modified without trusted-contract verification |
+| DOC301 | 🔶 partial | Link/anchor integrity enforced; required-reference relations planned |
+| DOC401 | ✅ | Over-documentation / size guard |
 
 ## AI agent workflow
 

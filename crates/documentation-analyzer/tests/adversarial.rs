@@ -164,6 +164,65 @@ fn bom_and_crlf_document_passes() {
 }
 
 #[test]
+fn inline_code_placeholder_is_exempt_but_bare_is_flagged() {
+    // `TODO` as inline code must not flag (sentinel-wrapped); bare TODO must.
+    let md = "---\nid: 0001\nstatus: proposed\ndate: 2026-12-07\n---\n\n# T\n\n## Context\n\nUse `TODO` as a literal token.\n\n## Decision\n\nDone.\n";
+    let (dir, contract) = setup(&[("docs/adr/0001-inline.md", md)]);
+    let result =
+        documentation_analyzer::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+    assert!(
+        !result.diagnostics.iter().any(|d| d.id == "DOC011"),
+        "inline code must be exempt: {:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn unclassified_doc_under_docs_is_doc010_error() {
+    let (dir, contract) = setup(&[("docs/stray.md", "# Stray\n\nNo type.\n")]);
+    let result =
+        documentation_analyzer::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.id == "DOC010" && d.severity == documentation_analyzer::Severity::Error),
+        "expected DOC010 error, got: {:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn id_pattern_mismatch_is_doc008() {
+    let dir = tempfile::tempdir().unwrap();
+    let contract: Contract = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1,
+        "documentTypes": [{
+            "name": "adr",
+            "paths": ["docs/adr/*.md"],
+            "requiredMetadata": ["id"],
+            "requiredSections": [],
+            "uniqueIds": true,
+            "idPattern": "^ADR-[0-9]+$"
+        }]
+    }))
+    .unwrap();
+    documentation_contract::validate_contract(&contract).unwrap();
+    write(
+        dir.path(),
+        "docs/adr/0001-x.md",
+        "---\nid: 0001\n---\n\n# T\n",
+    );
+    let result =
+        documentation_analyzer::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+    assert!(
+        result.diagnostics.iter().any(|d| d.id == "DOC008"),
+        "expected DOC008 for idPattern mismatch, got: {:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
 fn git_flag_injection_base_is_fail_closed() {
     let (dir, contract) = setup(&[("docs/adr/0001-real.md", &good_adr("0001"))]);
     // Looks like a git flag; must be treated as an (unknown) revision, never executed.

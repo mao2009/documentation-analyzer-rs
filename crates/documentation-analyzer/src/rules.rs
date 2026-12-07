@@ -20,7 +20,7 @@ pub fn check_documents(
         if doc.document_type.is_none() && looks_like_doc(&doc.rel) {
             diagnostics.push(Diagnostic {
                 id: "DOC010".to_string(),
-                severity: Severity::Warning,
+                severity: Severity::Error,
                 message: format!(
                     "unclassified document '{}' matches no documentType",
                     doc.rel
@@ -140,6 +140,32 @@ fn check_one(
         }
     }
 
+    // idPattern: the declared document id must match when the contract
+    // constrains it (previously validated as regex but never enforced).
+    if let Some(pat) = &dt.id_pattern {
+        if let Some(id) = doc.parsed.front_matter.get("id") {
+            let id = id.trim();
+            if !id.is_empty() {
+                if let Ok(re) = regex::Regex::new(pat) {
+                    if !re.is_match(id) {
+                        diagnostics.push(Diagnostic {
+                            id: "DOC008".to_string(),
+                            severity: Severity::Error,
+                            message: format!("id '{id}' violates idPattern in {}", doc.rel),
+                            document_type: Some(dt.name.clone()),
+                            path: doc.rel.clone(),
+                            line: Some(1),
+                            column: None,
+                            contract_ref: Some(format!("documentTypes[{}].idPattern", dt.name)),
+                            expected: Some(pat.clone()),
+                            actual: Some(id.to_string()),
+                            remediation: Some("Use an id matching idPattern.".to_string()),
+                        });
+                    }
+                }
+            }
+        }
+    }
     // Build alias-aware heading index.
     let mut alias_of: BTreeMap<String, String> = BTreeMap::new();
     for (canonical, aliases) in &dt.section_aliases {
@@ -364,12 +390,13 @@ fn check_one(
         }
     }
 
-    // DOC011: banned placeholders. Body text outside code blocks only; the
-    // parser already excluded fenced code from section bodies, but inline
-    // code spans are also excluded by scanning the raw body minus backticks.
-    let mut placeholders = dt.banned_placeholders.clone();
-    if placeholders.is_empty() {
-        placeholders = vec![
+    // DOC011: banned placeholders. Fenced code never reaches section bodies
+    // (parser-level exclusion); inline code spans are wrapped in \0
+    // sentinels by the parser and removed here before scanning.
+    let placeholders: Vec<String> = match &dt.banned_placeholders {
+        // Explicit empty list disables the check; missing/null means defaults.
+        Some(list) => list.clone(),
+        None => vec![
             "TODO".to_string(),
             "TBD".to_string(),
             "FIXME".to_string(),
@@ -377,8 +404,8 @@ fn check_one(
             "未記入".to_string(),
             "後で記載".to_string(),
             "後で書く".to_string(),
-        ];
-    }
+        ],
+    };
     let scan_targets: Vec<(u32, String)> = doc
         .parsed
         .sections
@@ -438,11 +465,14 @@ fn check_one(
     let _ = strip_html_comments;
 }
 
+/// Remove parser-emitted inline-code spans (`\0...\0`) before placeholder
+/// scanning. Plain backtick toggling cannot work: the parser strips
+/// backticks before this point.
 fn strip_inline_code(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_code = false;
     for ch in s.chars() {
-        if ch == '`' {
+        if ch == '\0' {
             in_code = !in_code;
             continue;
         }
@@ -513,7 +543,7 @@ mod tests {
             unique_ids: false,
             allow_empty_sections: true,
             section_aliases,
-            banned_placeholders: vec!["ZZZ-NEVER-MATCHES-PLACEHOLDER".to_string()],
+            banned_placeholders: Some(vec!["ZZZ-NEVER-MATCHES-PLACEHOLDER".to_string()]),
             id_pattern: None,
         };
         Contract {

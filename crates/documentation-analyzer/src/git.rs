@@ -43,6 +43,39 @@ pub enum GitError {
     NotARepo(String),
 }
 
+/// Reject revision-like inputs that start with `-` so values such as
+/// `--help` can never be parsed as git flags (defense in depth; no shell
+/// is used, but git would still interpret leading-dash positionals).
+/// Valid refs, SHAs, and `HEAD`-family expressions never start with `-`.
+pub(crate) fn reject_flag_like(value: &str) -> Result<(), GitError> {
+    if value.starts_with('-') {
+        return Err(GitError::UnknownBase(value.to_string()));
+    }
+    Ok(())
+}
+
+/// Read-only blob fetch: `git show <base>:<path>` (argument vector).
+/// Returns `None` when unreadable so callers can fail soft.
+pub fn show_blob(root: &Path, base: &str, path: &str) -> Option<String> {
+    reject_flag_like(base).ok()?;
+    reject_flag_like(path).ok()?;
+    let spec = format!("{base}:{path}");
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .arg("-c")
+        .arg("core.quotepath=false")
+        .arg("--no-pager")
+        .arg("show")
+        .arg(&spec)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
 fn git(root: &Path, args: &[&str]) -> Result<String, GitError> {
     let output = Command::new("git")
         .arg("-C")
@@ -62,6 +95,7 @@ fn git(root: &Path, args: &[&str]) -> Result<String, GitError> {
 
 /// Verify `base` resolves to a commit. Used to fail closed before diffing.
 pub fn resolve_base(root: &Path, base: &str) -> Result<String, GitError> {
+    reject_flag_like(base)?;
     let out = git(
         root,
         &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
@@ -92,6 +126,7 @@ pub fn compute_changes(
     ];
     if let Some(h) = head {
         // Resolve head to fail closed as well.
+        reject_flag_like(h)?;
         git(root, &["rev-parse", "--verify", &format!("{h}^{{commit}}")])
             .map_err(|_| GitError::UnknownBase(h.to_string()))?;
         owned.push(h.to_string());

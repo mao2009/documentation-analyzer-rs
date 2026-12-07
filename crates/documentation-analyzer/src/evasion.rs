@@ -60,32 +60,35 @@ pub fn check_against_trusted(
                         ));
                     }
                 }
-                if let Some(t) = &tdt.allowed_statuses {
-                    match &cdt.allowed_statuses {
-                        None => diagnostics.push(mk_relax(
-                            "DOC202",
-                            &tdt.name,
-                            "allowedStatuses was removed (status check disabled)".to_string(),
-                        )),
-                        Some(c) => {
-                            for s in t {
-                                if !c.contains(s) {
-                                    // Narrowing is fine; widening is flagged below.
-                                }
-                            }
-                            if c.len() > t.len() {
+                // allowedStatuses: any removal OR any addition is a policy
+                // change. Same-size swaps previously bypassed this check.
+                match (&tdt.allowed_statuses, &cdt.allowed_statuses) {
+                    (Some(_t), None) => diagnostics.push(mk_relax(
+                        "DOC202",
+                        &tdt.name,
+                        "allowedStatuses was removed (status check disabled)".to_string(),
+                    )),
+                    (Some(t), Some(c)) => {
+                        for s in t {
+                            if !c.contains(s) {
                                 diagnostics.push(mk_relax(
                                     "DOC202",
                                     &tdt.name,
-                                    format!(
-                                        "allowedStatuses widened: {} -> {}",
-                                        t.join(","),
-                                        c.join(",")
-                                    ),
+                                    format!("status '{s}' was removed from allowedStatuses"),
+                                ));
+                            }
+                        }
+                        for s in c {
+                            if !t.contains(s) {
+                                diagnostics.push(mk_relax(
+                                    "DOC202",
+                                    &tdt.name,
+                                    format!("status '{s}' was added to allowedStatuses"),
                                 ));
                             }
                         }
                     }
+                    (None, _) => {}
                 }
                 if tdt.unique_ids && !cdt.unique_ids {
                     diagnostics.push(mk_relax(
@@ -101,20 +104,166 @@ pub fn check_against_trusted(
                         "allowEmptySections was enabled".to_string(),
                     ));
                 }
+                // filenamePattern / idPattern: removal or any change weakens
+                // naming enforcement (patterns are owner-authored; textual
+                // comparison is exact but never silent).
+                for (label, t, c) in [
+                    (
+                        "filenamePattern",
+                        &tdt.filename_pattern,
+                        &cdt.filename_pattern,
+                    ),
+                    ("idPattern", &tdt.id_pattern, &cdt.id_pattern),
+                ] {
+                    if t != c {
+                        diagnostics.push(mk_relax(
+                            "DOC202",
+                            &tdt.name,
+                            format!(
+                                "{label} changed: {} -> {}",
+                                t.as_deref().unwrap_or("(unset)"),
+                                c.as_deref().unwrap_or("(unset)")
+                            ),
+                        ));
+                    }
+                }
+                // bannedPlaceholders: shrinkage (fewer tokens) weakens the
+                // check; explicit disable (`Some([])`) from a non-empty
+                // policy is the weakest change of all.
+                match (&tdt.banned_placeholders, &cdt.banned_placeholders) {
+                    (None, _) => {}
+                    (Some(t), Some(c)) => {
+                        for ph in t {
+                            if !c.contains(ph) {
+                                diagnostics.push(mk_relax(
+                                    "DOC202",
+                                    &tdt.name,
+                                    format!("banned placeholder '{ph}' was removed"),
+                                ));
+                            }
+                        }
+                    }
+                    (Some(t), None) if !t.is_empty() => diagnostics.push(mk_relax(
+                        "DOC202",
+                        &tdt.name,
+                        "bannedPlaceholders was reset to defaults".to_string(),
+                    )),
+                    (Some(_), None) => {}
+                }
+                // allowedSections: additions widen what may appear; removals
+                // narrow (allowed). Only additions flag.
+                if let (Some(t), Some(c)) = (&tdt.allowed_sections, &cdt.allowed_sections) {
+                    for s in c {
+                        if !t.contains(s) {
+                            diagnostics.push(mk_relax(
+                                "DOC202",
+                                &tdt.name,
+                                format!("allowedSections gained '{s}'"),
+                            ));
+                        }
+                    }
+                }
+                // sectionOrder: any change reorders enforcement.
+                if tdt.section_order != cdt.section_order {
+                    diagnostics.push(mk_relax(
+                        "DOC202",
+                        &tdt.name,
+                        "sectionOrder changed".to_string(),
+                    ));
+                }
+                // exclude: added exclusions shrink the verified set (DOC203).
+                for e in &cdt.exclude {
+                    if !tdt.exclude.contains(e) {
+                        diagnostics.push(Diagnostic {
+                            id: "DOC203".to_string(),
+                            severity: Severity::Error,
+                            message: format!(
+                                "contract relaxation for '{}': exclude pattern '{e}' was added",
+                                tdt.name
+                            ),
+                            document_type: Some(tdt.name.clone()),
+                            path: "documentation.contract.json".to_string(),
+                            line: None,
+                            column: None,
+                            contract_ref: Some(
+                                "protected: documentation.contract.json".to_string(),
+                            ),
+                            expected: Some("no new exclusions".to_string()),
+                            actual: Some(format!("added '{e}'")),
+                            remediation: Some(
+                                "Remove the exclusion or obtain Owner approval.".to_string(),
+                            ),
+                        });
+                    }
+                }
             }
         }
     }
-    // DOC202: removed changeRequirement ids (obligation dropped).
+    // DOC202: removed changeRequirements (obligation dropped) and per-rule
+    // weakening (narrower triggers, weaker required change).
     for req in &trusted.change_requirements {
-        if !candidate.change_requirements.iter().any(|c| c.id == req.id) {
-            diagnostics.push(mk_relax(
+        match candidate
+            .change_requirements
+            .iter()
+            .find(|c| c.id == req.id)
+        {
+            None => diagnostics.push(mk_relax(
                 "DOC202",
                 &req.id,
                 format!(
                     "changeRequirement '{}' was removed from the contract",
                     req.id
                 ),
-            ));
+            )),
+            Some(c) => {
+                // Narrower `when` triggers fewer obligations: any removed
+                // trigger pattern weakens the rule.
+                for p in &req.when.paths {
+                    if !c.when.paths.contains(p) {
+                        diagnostics.push(mk_relax(
+                            "DOC202",
+                            &req.id,
+                            format!("changeRequirement '{}' trigger '{p}' was removed", req.id),
+                        ));
+                    }
+                }
+                // Weaker `require.change`: added-or-modified > modified >
+                // added in obligation strength for existing files.
+                if change_strength(&c.require.change) < change_strength(&req.require.change) {
+                    diagnostics.push(mk_relax(
+                        "DOC202",
+                        &req.id,
+                        format!(
+                            "changeRequirement '{}' change weakened: {} -> {}",
+                            req.id, req.require.change, c.require.change
+                        ),
+                    ));
+                }
+                // Dropping the required documentType in favor of raw paths
+                // (or shrinking the required paths) weakens the obligation.
+                if req.require.document_type.is_some() && c.require.document_type.is_none() {
+                    diagnostics.push(mk_relax(
+                        "DOC202",
+                        &req.id,
+                        format!(
+                            "changeRequirement '{}' no longer requires a document type",
+                            req.id
+                        ),
+                    ));
+                }
+                for p in &req.require.paths {
+                    if !c.require.paths.contains(p) {
+                        diagnostics.push(mk_relax(
+                            "DOC202",
+                            &req.id,
+                            format!(
+                                "changeRequirement '{}' required path '{p}' was removed",
+                                req.id
+                            ),
+                        ));
+                    }
+                }
+            }
         }
     }
     // DOC206 (error): removed protected.paths entries (protection dropped).
@@ -137,28 +286,96 @@ pub fn check_against_trusted(
             });
         }
     }
-    // DOC205-adjacent: exception list growth.
-    if candidate.exceptions.len() > trusted.exceptions.len() {
-        diagnostics.push(Diagnostic {
-            id: "DOC205".to_string(),
-            severity: Severity::Error,
-            message: format!(
-                "exception list grew from {} to {} entries",
-                trusted.exceptions.len(),
-                candidate.exceptions.len()
-            ),
-            document_type: None,
-            path: "documentation.contract.json".to_string(),
-            line: None,
-            column: None,
-            contract_ref: Some("exceptions".to_string()),
-            expected: Some("no unapproved exception growth".to_string()),
-            actual: Some(format!(
-                "+{}",
-                candidate.exceptions.len() - trusted.exceptions.len()
-            )),
-            remediation: Some("Remove the added exceptions or obtain Owner approval.".to_string()),
-        });
+    // overDocumentation: raised budgets or added document types weaken
+    // over-documentation suppression.
+    match (&trusted.over_documentation, &candidate.over_documentation) {
+        (Some(_), None) => diagnostics.push(mk_relax(
+            "DOC202",
+            "overDocumentation",
+            "overDocumentation section was removed".to_string(),
+        )),
+        (Some(t), Some(c)) => {
+            for (label, tv, cv) in [
+                (
+                    "maxBytesPerDocument",
+                    t.max_bytes_per_document,
+                    c.max_bytes_per_document,
+                ),
+                (
+                    "maxSectionsPerDocument",
+                    t.max_sections_per_document.map(|v| v as u64),
+                    c.max_sections_per_document.map(|v| v as u64),
+                ),
+                (
+                    "maxAddedDocuments",
+                    t.max_added_documents.map(|v| v as u64),
+                    c.max_added_documents.map(|v| v as u64),
+                ),
+            ] {
+                if cv.unwrap_or(u64::MAX) > tv.unwrap_or(u64::MAX) {
+                    diagnostics.push(mk_relax(
+                        "DOC202",
+                        "overDocumentation",
+                        format!(
+                            "{label} raised: {} -> {}",
+                            tv.map(|v| v.to_string()).as_deref().unwrap_or("(unset)"),
+                            cv.map(|v| v.to_string()).as_deref().unwrap_or("(unset)")
+                        ),
+                    ));
+                }
+            }
+            if let (Some(t), Some(c)) = (&t.allowed_document_types, &c.allowed_document_types) {
+                for a in c {
+                    if !t.contains(a) {
+                        diagnostics.push(mk_relax(
+                            "DOC202",
+                            "overDocumentation",
+                            format!("allowedDocumentTypes gained '{a}'"),
+                        ));
+                    }
+                }
+            }
+        }
+        (None, _) => {}
+    }
+    // DOC205: exception set comparison. Growth is the classic bypass, but
+    // replacement at equal length (swap one exception for a broader one)
+    // must also surface: any (diagnosticId, path) pair absent from trusted.
+    for e in &candidate.exceptions {
+        let known = trusted
+            .exceptions
+            .iter()
+            .any(|t| t.diagnostic_id == e.diagnostic_id && t.path == e.path);
+        if !known {
+            diagnostics.push(Diagnostic {
+                id: "DOC205".to_string(),
+                severity: Severity::Error,
+                message: format!(
+                    "new exception '{}' for '{}' is not in the trusted contract",
+                    e.diagnostic_id, e.path
+                ),
+                document_type: None,
+                path: "documentation.contract.json".to_string(),
+                line: None,
+                column: None,
+                contract_ref: Some("exceptions".to_string()),
+                expected: Some("no unapproved exceptions".to_string()),
+                actual: Some(format!("{}:{}", e.diagnostic_id, e.path)),
+                remediation: Some(
+                    "Remove the added exception or obtain Owner approval.".to_string(),
+                ),
+            });
+        }
+    }
+}
+
+/// Obligation strength ordering for `require.change` values.
+fn change_strength(change: &str) -> u8 {
+    match change {
+        "added-or-modified" => 2,
+        "modified" => 1,
+        "added" => 0,
+        _ => 0,
     }
 }
 
@@ -202,7 +419,7 @@ pub fn check_baseline_and_exceptions(
         if protected_hit {
             diagnostics.push(Diagnostic {
                 id: "DOC206".to_string(),
-                severity: Severity::Warning,
+                severity: Severity::Error,
                 message: format!(
                     "protected path '{}' was modified; CI must re-verify with the trusted contract",
                     c.path
@@ -304,6 +521,243 @@ mod tests {
         assert!(
             diags.iter().all(|d| d.id != "DOC202" && d.id != "DOC206"),
             "no relaxation expected, got: {diags:?}"
+        );
+    }
+
+    fn adr_type(name: &str, mut patch: impl FnMut(&mut serde_json::Value)) -> serde_json::Value {
+        let mut dt = json!({
+            "name": name,
+            "paths": ["docs/adr/*.md"],
+            "requiredSections": ["Context"],
+            "requiredMetadata": ["id"],
+            "allowedStatuses": ["proposed", "accepted"],
+            "uniqueIds": true
+        });
+        patch(&mut dt);
+        dt
+    }
+
+    fn contracts(old_dt: serde_json::Value, new_dt: serde_json::Value) -> (Contract, Contract) {
+        let mk = |dt: serde_json::Value| {
+            serde_json::from_value(json!({
+                "schemaVersion": 1,
+                "documentTypes": [dt],
+                "changeRequirements": [],
+                "protected": {"paths": []}
+            }))
+            .unwrap()
+        };
+        (mk(old_dt), mk(new_dt))
+    }
+
+    fn doc202s(diags: &[Diagnostic]) -> Vec<&Diagnostic> {
+        diags.iter().filter(|d| d.id == "DOC202").collect()
+    }
+
+    #[test]
+    fn status_swap_same_size_is_flagged() {
+        let (t, c) = contracts(
+            adr_type("adr", |_| {}),
+            adr_type("adr", |dt| {
+                dt["allowedStatuses"] = json!(["proposed", "hacked"]);
+            }),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags).len() >= 2,
+            "swap must flag removal + addition, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn status_removal_and_addition_each_flagged() {
+        let (t, c) = contracts(
+            adr_type("adr", |_| {}),
+            adr_type("adr", |dt| {
+                dt["allowedStatuses"] = json!(["proposed"]);
+            }),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags)
+                .iter()
+                .any(|d| d.actual.as_deref().unwrap_or("").contains("accepted")),
+            "removal must flag, got: {diags:?}"
+        );
+        let (t2, c2) = contracts(
+            adr_type("adr", |_| {}),
+            adr_type("adr", |dt| {
+                dt["allowedStatuses"] = json!(["proposed", "accepted", "extra"]);
+            }),
+        );
+        let mut diags2 = Vec::new();
+        check_against_trusted(Path::new("."), &t2, &c2, &[], &mut diags2);
+        assert!(
+            doc202s(&diags2)
+                .iter()
+                .any(|d| d.actual.as_deref().unwrap_or("").contains("extra")),
+            "addition must flag, got: {diags2:?}"
+        );
+    }
+
+    #[test]
+    fn identical_statuses_are_silent() {
+        let (t, c) = contracts(adr_type("adr", |_| {}), adr_type("adr", |_| {}));
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            diags.is_empty(),
+            "identical contracts must be silent, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn pattern_and_placeholder_weakening_flagged() {
+        let (t, c) = contracts(
+            adr_type("adr", |dt| {
+                dt["filenamePattern"] = json!("^[0-9]+-.*\\.md$");
+                dt["idPattern"] = json!("^ADR-[0-9]+$");
+                dt["bannedPlaceholders"] = json!(["TODO", "FIXME"]);
+            }),
+            adr_type("adr", |dt| {
+                dt["filenamePattern"] = json!("^.*\\.md$");
+                dt["bannedPlaceholders"] = json!(["TODO"]);
+            }),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        let hits = doc202s(&diags);
+        assert!(
+            hits.iter().any(|d| d
+                .actual
+                .as_deref()
+                .unwrap_or("")
+                .contains("filenamePattern")),
+            "filenamePattern change must flag, got: {diags:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|d| d.actual.as_deref().unwrap_or("").contains("idPattern")),
+            "idPattern removal must flag, got: {diags:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|d| d.actual.as_deref().unwrap_or("").contains("FIXME")),
+            "placeholder removal must flag, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn added_exclude_is_doc203() {
+        let (t, c) = contracts(
+            adr_type("adr", |_| {}),
+            adr_type("adr", |dt| {
+                dt["exclude"] = json!(["docs/adr/draft-*.md"]);
+            }),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            diags.iter().any(|d| d.id == "DOC203"),
+            "added exclusion must be DOC203, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn weakened_change_requirement_is_doc202() {
+        let mk = |change: &str| {
+            serde_json::from_value::<Contract>(json!({
+                "schemaVersion": 1,
+                "documentTypes": [{"name": "guide", "paths": ["docs/*.md"]}],
+                "changeRequirements": [{
+                    "id": "cr",
+                    "when": {"paths": ["src/*.rs"]},
+                    "require": {"documentType": "guide", "change": change}
+                }],
+                "protected": {"paths": []}
+            }))
+            .unwrap()
+        };
+        let (t, c) = (mk("added-or-modified"), mk("added"));
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags)
+                .iter()
+                .any(|d| d.actual.as_deref().unwrap_or("").contains("weakened")),
+            "change weakening must flag, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn overdoc_budget_raise_is_doc202() {
+        let mk = |max: u64| {
+            serde_json::from_value::<Contract>(json!({
+                "schemaVersion": 1,
+                "documentTypes": [{"name": "guide", "paths": ["docs/*.md"]}],
+                "changeRequirements": [],
+                "protected": {"paths": []},
+                "overDocumentation": {"maxAddedDocuments": max}
+            }))
+            .unwrap()
+        };
+        let (t, c) = (mk(2), mk(200));
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags).iter().any(|d| d
+                .actual
+                .as_deref()
+                .unwrap_or("")
+                .contains("maxAddedDocuments")),
+            "budget raise must flag, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn exception_swap_at_equal_length_is_doc205() {
+        let mk = |entries: serde_json::Value| {
+            serde_json::from_value::<Contract>(json!({
+                "schemaVersion": 1,
+                "documentTypes": [{"name": "guide", "paths": ["docs/*.md"]}],
+                "changeRequirements": [],
+                "protected": {"paths": []},
+                "exceptions": entries
+            }))
+            .unwrap()
+        };
+        let t = mk(json!([{"diagnosticId": "DOC002", "path": "docs/a.md", "reason": "x"}]));
+        let c = mk(json!([{"diagnosticId": "DOC002", "path": "docs/b.md", "reason": "x"}]));
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            diags.iter().any(|d| d.id == "DOC205"),
+            "exception replacement must be DOC205, got: {diags:?}"
+        );
+        let mut diags2 = Vec::new();
+        check_against_trusted(Path::new("."), &t, &t, &[], &mut diags2);
+        assert!(
+            diags2.is_empty(),
+            "identical exceptions must be silent, got: {diags2:?}"
+        );
+    }
+
+    #[test]
+    fn local_protected_touch_without_trusted_is_doc206_error() {
+        let contract = contract_with(json!([]), vec!["documentation.contract.json"]);
+        let changes = vec![crate::git::FileChange {
+            path: "documentation.contract.json".to_string(),
+            status: crate::git::ChangeStatus::Modified,
+        }];
+        let mut diags = Vec::new();
+        check_baseline_and_exceptions(Path::new("."), &contract, &changes, &mut diags);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.id == "DOC206" && d.severity == Severity::Error),
+            "expected DOC206 error, got: {diags:?}"
         );
     }
 }

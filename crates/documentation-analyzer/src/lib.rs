@@ -214,11 +214,25 @@ pub fn analyze(
             &changes,
             &mut diagnostics,
         );
+        // Accepted-ADR immutability (DOC103) and status transitions
+        // (DOC104) need the same base revision the diff was computed from.
+        adr::check_adr_history(
+            root,
+            options.base.as_deref().unwrap_or("HEAD"),
+            contract,
+            &changes,
+            &documents,
+            &mut diagnostics,
+        );
         overdoc::check_added_budget(contract, &changes, &mut diagnostics);
         if let Some(trusted) = &options.trusted_contract {
             evasion::check_against_trusted(root, trusted, contract, &changes, &mut diagnostics);
+        } else {
+            // No trusted contract: any protected-path touch is fail-closed
+            // (DOC206 error). With a trusted contract the precise
+            // DOC201/DOC202/DOC205/DOC206 diff above decides.
+            evasion::check_baseline_and_exceptions(root, contract, &changes, &mut diagnostics);
         }
-        evasion::check_baseline_and_exceptions(root, contract, &changes, &mut diagnostics);
     } else if options.base.is_some() {
         // Requested a diff but got zero changes: still verify protections when
         // the contract file itself changed versus base (handled above via

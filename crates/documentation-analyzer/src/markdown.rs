@@ -330,7 +330,7 @@ pub fn parse_markdown(text: &str) -> ParsedMarkdown {
                     });
                 }
             }
-            Event::Text(t) | Event::Code(t) => {
+            Event::Text(t) => {
                 if in_heading {
                     heading_text.push_str(&t);
                 } else if in_code_block {
@@ -338,6 +338,22 @@ pub fn parse_markdown(text: &str) -> ParsedMarkdown {
                 } else {
                     current_body.push_str(&t);
                     current_body.push(' ');
+                }
+            }
+            // Inline code: wrap in \0 sentinels so downstream checks can
+            // exempt literal code spans (e.g. `TODO`) from placeholder
+            // scans. Backticks are already stripped by the parser, so a
+            // backtick scan could never work here (see DOC011 history).
+            Event::Code(t) => {
+                if in_heading {
+                    heading_text.push_str(&t);
+                } else if in_code_block {
+                    code_spans.push(t.to_string());
+                } else {
+                    code_spans.push(t.to_string());
+                    current_body.push('\0');
+                    current_body.push_str(&t);
+                    current_body.push_str("\0 ");
                 }
             }
             Event::Html(h) | Event::InlineHtml(h) => {

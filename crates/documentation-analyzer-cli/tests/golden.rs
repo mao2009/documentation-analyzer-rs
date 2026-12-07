@@ -71,3 +71,55 @@ fn analyze_is_deterministic() {
         "analysis JSON must be byte-identical"
     );
 }
+
+/// End-to-end: `new` scaffolds a document that passes its own gate (F3).
+/// A scaffold containing a banned placeholder would fail DOC011 immediately.
+#[test]
+fn new_scaffold_passes_own_gate() {
+    let bin = env!("CARGO_BIN_EXE_documentation-analyzer");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let contract = r#"{
+      "schemaVersion": 1,
+      "documentTypes": [{
+        "name": "adr",
+        "paths": ["docs/adr/*.md"],
+        "requiredMetadata": ["id", "status", "date"],
+        "requiredSections": ["Context", "Decision"],
+        "allowedStatuses": ["proposed", "accepted"],
+        "uniqueIds": true,
+        "allowEmptySections": false
+      }]
+    }"#;
+    std::fs::write(dir.path().join("contract.json"), contract).expect("contract");
+    let target = dir.path().join("docs/adr/0001-x.md");
+    let st = std::process::Command::new(bin)
+        .args([
+            "new",
+            "--root",
+            dir.path().to_str().unwrap(),
+            "--contract",
+            "contract.json",
+            "adr",
+            target.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run new");
+    assert!(st.success(), "new must succeed");
+    let out = std::process::Command::new(bin)
+        .args([
+            "check",
+            "--root",
+            dir.path().to_str().unwrap(),
+            "--contract",
+            "contract.json",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run check");
+    assert!(
+        out.status.success(),
+        "scaffold must pass its own gate: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}

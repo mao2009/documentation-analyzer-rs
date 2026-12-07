@@ -43,6 +43,11 @@ documentation-analyzer explain DOC002
 ```
 
 終了コード：`0` 適合、`1` 規則違反、`2` 設定・解析・実行エラー。
+回避・保護系（DOC102空白のみ／DOC206、DOC010、DOC103〜DOC108）は既定でエラー。
+`--strict` で残りの警告も失敗扱いにする。
+
+CI注意：`--base` 差分とDOC103/DOC104履歴検査のため `fetch-depth: 0` を使用すること。
+shallow cloneでは履歴欠落がfail-closedのDOC102エラーになる。
 
 ## AI Agent の作業ループ
 

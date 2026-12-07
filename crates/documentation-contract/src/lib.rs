@@ -66,8 +66,11 @@ pub struct DocumentType {
     pub allow_empty_sections: bool,
     #[serde(rename = "sectionAliases", default)]
     pub section_aliases: std::collections::BTreeMap<String, Vec<String>>,
+    /// Banned placeholder tokens. `None` (missing/null) means the built-in
+    /// defaults; `Some([])` explicitly disables the check. This distinction
+    /// keeps "unset" from silently meaning the same as "disabled".
     #[serde(rename = "bannedPlaceholders", default)]
-    pub banned_placeholders: Vec<String>,
+    pub banned_placeholders: Option<Vec<String>>,
     #[serde(rename = "idPattern", default)]
     pub id_pattern: Option<String>,
 }

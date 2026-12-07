@@ -104,7 +104,7 @@ pub fn check_traceability(
                 });
                 continue;
             }
-            let exists_on_disk = root.join(&normalized).is_file();
+            let exists_on_disk = is_regular_file(root, &normalized);
             let known_target = known.get(normalized.as_str());
             if !exists_on_disk && known_target.is_none() {
                 if !seen.insert(target.to_string()) {
@@ -204,6 +204,17 @@ fn lexical_normalize(path: &Path) -> String {
         return String::new();
     }
     parts.join("/")
+}
+
+/// True only for non-symlink regular files (consistent with discovery's
+/// never-follow-symlinks rule). `Path::is_file` follows symlinks, which
+/// would let a linked-out target satisfy resolution.
+fn is_regular_file(root: &Path, rel: &str) -> bool {
+    let full = root.join(rel);
+    match std::fs::symlink_metadata(&full) {
+        Ok(meta) => !meta.file_type().is_symlink() && meta.file_type().is_file(),
+        Err(_) => false,
+    }
 }
 
 fn anchor_exists(sections: &[crate::markdown::Section], anchor: &str) -> bool {

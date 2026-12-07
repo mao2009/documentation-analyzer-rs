@@ -102,11 +102,13 @@ fn resolve_link_target(source_rel: &str, target: &str) -> Option<String> {
     if target.starts_with('#') {
         return None;
     }
-    let (file_part, _) = match target.split_once('#') {
-        Some((f, a)) => (f, Some(a)),
-        None => (target, None),
+    let file_part = match target.split_once('#') {
+        Some((f, _)) => f,
+        None => target,
     };
-    let file_part = file_part.trim();
+    // Strip URL query strings before file resolution so `doc.md?x=1`
+    // resolves like `doc.md` (consistent with trace.rs DOC009).
+    let file_part = file_part.split('?').next().unwrap_or("").trim();
     if file_part.is_empty() {
         return None;
     }
@@ -371,6 +373,131 @@ pub fn check_adr(
             }
         }
     }
+}
+
+/// History-aware ADR checks (DOC103/DOC104). Compares the base-revision
+/// blob (`git show <base>:<path>`, fail-soft when unreadable) against the
+/// worktree document for Modified changes:
+/// - DOC103: an `accepted` ADR whose decision body changed. Front-matter-only
+///   edits (typo fixes, metadata) are allowed; body changes require a new
+///   superseding ADR.
+/// - DOC104: a status change not permitted by the type's `statusTransitions`
+///   map. Types without a map allow any transition (documented).
+///
+/// Only ADR-like document types are examined.
+pub fn check_adr_history(
+    root: &Path,
+    base: &str,
+    contract: &Contract,
+    changes: &[crate::git::FileChange],
+    documents: &[AnalyzedDocument],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let by_rel: std::collections::BTreeMap<&str, &AnalyzedDocument> =
+        documents.iter().map(|d| (d.rel.as_str(), d)).collect();
+    for c in changes {
+        if c.status != crate::git::ChangeStatus::Modified {
+            continue;
+        }
+        let Some(doc) = by_rel.get(c.path.as_str()) else {
+            continue;
+        };
+        let Some(type_name) = &doc.document_type else {
+            continue;
+        };
+        let Some(dt) = contract.document_type(type_name) else {
+            continue;
+        };
+        if !is_adr_type(&dt.name) {
+            continue;
+        }
+        let Some(base_text) = crate::git::show_blob(root, base, &c.path) else {
+            continue;
+        };
+        let base_parsed = crate::markdown::parse_markdown(&base_text);
+        let base_status = base_parsed
+            .front_matter
+            .get("status")
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let head_status = doc
+            .parsed
+            .front_matter
+            .get("status")
+            .map(|s| s.trim())
+            .unwrap_or("");
+        // DOC103: accepted ADR body is immutable.
+        if base_status == "accepted" && body_text_changed(&base_parsed, &doc.parsed) {
+            diagnostics.push(Diagnostic {
+                id: "DOC103".to_string(),
+                severity: Severity::Error,
+                message: format!(
+                    "accepted ADR '{}' body was modified; supersede it with a new ADR instead",
+                    doc.rel
+                ),
+                document_type: Some(dt.name.clone()),
+                path: doc.rel.clone(),
+                line: None,
+                column: None,
+                contract_ref: None,
+                expected: Some("immutable accepted decision body".to_string()),
+                actual: Some("body changed".to_string()),
+                remediation: Some(
+                    "Revert the body edit, or create a new ADR that supersedes this one."
+                        .to_string(),
+                ),
+            });
+        }
+        // DOC104: status transitions must follow the declared map.
+        if !base_status.is_empty() && !head_status.is_empty() && base_status != head_status {
+            let allowed = dt
+                .status_transitions
+                .as_ref()
+                .and_then(|m| m.get(base_status))
+                .is_some_and(|targets| targets.iter().any(|t| t == head_status));
+            let has_map = dt.status_transitions.is_some();
+            if has_map && !allowed {
+                diagnostics.push(Diagnostic {
+                    id: "DOC104".to_string(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "invalid status transition '{base_status}' -> '{head_status}' in {}",
+                        doc.rel
+                    ),
+                    document_type: Some(dt.name.clone()),
+                    path: doc.rel.clone(),
+                    line: Some(1),
+                    column: None,
+                    contract_ref: Some(format!("documentTypes[{}].statusTransitions", dt.name)),
+                    expected: Some("transition permitted by statusTransitions".to_string()),
+                    actual: Some(format!("{base_status} -> {head_status}")),
+                    remediation: Some(
+                        "Use a permitted transition or amend the contract with Owner approval."
+                            .to_string(),
+                    ),
+                });
+            }
+        }
+    }
+}
+
+/// Whitespace-insensitive comparison of section titles + bodies.
+fn body_text_changed(
+    base: &crate::markdown::ParsedMarkdown,
+    head: &crate::markdown::ParsedMarkdown,
+) -> bool {
+    fn normalized(parsed: &crate::markdown::ParsedMarkdown) -> String {
+        parsed
+            .sections
+            .iter()
+            .map(|s| format!("{} {}", s.title, s.body))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    normalized(base) != normalized(head)
 }
 
 /// DFS over successor edges; returns the sorted set of ADR ids that lie on a

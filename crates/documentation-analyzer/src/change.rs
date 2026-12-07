@@ -1,7 +1,6 @@
 //! Change-triggered creation/update obligations (DOC101/DOC102/DOC108).
 
 use std::path::Path;
-use std::process::Command;
 
 use documentation_contract::Contract;
 use glob::Pattern;
@@ -33,25 +32,11 @@ pub fn is_whitespace_only_change(base: &str, head: &str) -> bool {
 }
 
 /// Read-only fetch of a path's content at `base` via
-/// `git show <base>:<path>` (argument vector, no shell).
+/// [`git::show_blob`](crate::git::show_blob) (argument vector, no shell).
 /// Returns `None` when the blob is unreadable (e.g. new file) so callers
 /// can fail soft.
 fn base_content(root: &Path, base: &str, path: &str) -> Option<String> {
-    let spec = format!("{base}:{path}");
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .arg("-c")
-        .arg("core.quotepath=false")
-        .arg("--no-pager")
-        .arg("show")
-        .arg(&spec)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout).ok()
+    crate::git::show_blob(root, base, path)
 }
 
 pub fn check_change_requirements(
@@ -157,7 +142,7 @@ fn check_inner(
                     if is_whitespace_only_change(&base_text, &head_text) {
                         diagnostics.push(Diagnostic {
                             id: "DOC102".to_string(),
-                            severity: Severity::Warning,
+                            severity: Severity::Error,
                             message: format!(
                                 "documentation change is whitespace-only: '{}' (requirement '{}')",
                                 c.path, req.id
@@ -404,10 +389,10 @@ mod tests {
         check_change_requirements_with_content(&root, "HEAD", &contract, &changes, &mut diags);
         assert!(
             diags.iter().any(|d| d.id == "DOC102"
-                && d.severity == Severity::Warning
+                && d.severity == Severity::Error
                 && d.message
                     .contains("documentation change is whitespace-only")),
-            "expected DOC102 whitespace-only warning, got: {diags:?}"
+            "expected DOC102 whitespace-only error, got: {diags:?}"
         );
     }
 

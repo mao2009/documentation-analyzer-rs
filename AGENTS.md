@@ -25,6 +25,9 @@ Human and AI contributors must follow the agent workflow below.
 - Analysis failures are errors (fail-closed), never silent passes.
 - Candidate-branch contracts are untrusted; CI verifies against the base revision.
 - Keep crates to 3 (`documentation-contract`, `documentation-analyzer`, `documentation-analyzer-cli`).
+- Unclassified markdown outside `docs/` and the top-level READMEs is out of
+  scope by design (DOC010); add a `documentType` if a new docs area needs
+  enforcement.
 - Write new ADRs for significant design decisions under `docs/adr/` (status `proposed` by default).
 - Do not modify related repositories (`ArchitectureAnalyzer`, `architecture-analyzer-rs`).
 

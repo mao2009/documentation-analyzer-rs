@@ -67,6 +67,7 @@
             }
           },
           "bannedPlaceholders": {
+            "description": "Missing/null applies built-in defaults; an explicit empty array disables the check.",
             "type": "array",
             "items": { "type": "string", "minLength": 1 }
           },
