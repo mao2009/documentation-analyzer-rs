@@ -104,6 +104,39 @@ pub fn check_against_trusted(
             }
         }
     }
+    // DOC202: removed changeRequirement ids (obligation dropped).
+    for req in &trusted.change_requirements {
+        if !candidate.change_requirements.iter().any(|c| c.id == req.id) {
+            diagnostics.push(mk_relax(
+                "DOC202",
+                &req.id,
+                format!(
+                    "changeRequirement '{}' was removed from the contract",
+                    req.id
+                ),
+            ));
+        }
+    }
+    // DOC206 (error): removed protected.paths entries (protection dropped).
+    for p in &trusted.protected.paths {
+        if !candidate.protected.paths.iter().any(|c| c == p) {
+            diagnostics.push(Diagnostic {
+                id: "DOC206".to_string(),
+                severity: Severity::Error,
+                message: format!("protected path pattern '{p}' was removed from the contract"),
+                document_type: None,
+                path: "documentation.contract.json".to_string(),
+                line: None,
+                column: None,
+                contract_ref: Some("protected.paths".to_string()),
+                expected: Some("contract preserves protected.paths".to_string()),
+                actual: Some(format!("'{p}' removed")),
+                remediation: Some(
+                    "Restore the protected path or obtain Owner approval.".to_string(),
+                ),
+            });
+        }
+    }
     // DOC205-adjacent: exception list growth.
     if candidate.exceptions.len() > trusted.exceptions.len() {
         diagnostics.push(Diagnostic {
@@ -187,5 +220,90 @@ pub fn check_baseline_and_exceptions(
                 ),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn contract_with(change_reqs: serde_json::Value, protected: Vec<&str>) -> Contract {
+        let protected: Vec<serde_json::Value> =
+            protected.into_iter().map(serde_json::Value::from).collect();
+        serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "documentTypes": [{"name": "guide", "paths": ["docs/*.md"]}],
+            "changeRequirements": change_reqs,
+            "protected": {"paths": protected}
+        }))
+        .unwrap()
+    }
+
+    fn change_req(id: &str) -> serde_json::Value {
+        json!({
+            "id": id,
+            "when": {"paths": ["src/*.rs"]},
+            "require": {"documentType": "guide", "change": "added-or-modified"}
+        })
+    }
+
+    #[test]
+    fn removed_change_requirement_emits_doc202() {
+        let trusted = contract_with(
+            json!([change_req("cr-keep"), change_req("cr-drop")]),
+            vec![],
+        );
+        let candidate = contract_with(json!([change_req("cr-keep")]), vec![]);
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &trusted, &candidate, &[], &mut diags);
+        assert!(
+            diags.iter().any(|d| d.id == "DOC202"
+                && d.severity == Severity::Error
+                && d.actual.as_deref().unwrap_or("").contains("cr-drop")),
+            "expected DOC202 for cr-drop, got: {diags:?}"
+        );
+        assert!(
+            diags
+                .iter()
+                .all(|d| !(d.id == "DOC202"
+                    && d.actual.as_deref().unwrap_or("").contains("cr-keep"))),
+            "kept requirement must not flag: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn removed_protected_path_emits_doc206_error() {
+        let trusted = contract_with(
+            json!([]),
+            vec!["documentation.contract.json", "docs/adr/*.md"],
+        );
+        let candidate = contract_with(json!([]), vec!["documentation.contract.json"]);
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &trusted, &candidate, &[], &mut diags);
+        assert!(
+            diags.iter().any(|d| d.id == "DOC206"
+                && d.severity == Severity::Error
+                && d.message.contains("docs/adr/*.md")),
+            "expected DOC206 error for removed protected path, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn preserved_protections_emit_nothing() {
+        let trusted = contract_with(
+            json!([change_req("cr-1")]),
+            vec!["documentation.contract.json"],
+        );
+        let candidate = contract_with(
+            json!([change_req("cr-1")]),
+            vec!["documentation.contract.json"],
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &trusted, &candidate, &[], &mut diags);
+        assert!(
+            diags.iter().all(|d| d.id != "DOC202" && d.id != "DOC206"),
+            "no relaxation expected, got: {diags:?}"
+        );
     }
 }
