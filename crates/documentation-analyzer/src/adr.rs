@@ -17,11 +17,166 @@ pub fn is_adr_type(name: &str) -> bool {
     name.to_lowercase().contains("adr")
 }
 
+/// Front-matter keys that declare a successor for a superseded ADR.
+const SUCCESSOR_KEYS: [&str; 4] = [
+    "successor",
+    "superseded-by",
+    "superseded_by",
+    "supersededBy",
+];
+
+/// Statuses that mark an ADR as no longer current for DOC107.
+fn is_retired_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_lowercase().as_str(),
+        "deprecated" | "superseded" | "rejected"
+    )
+}
+
+/// Split a front-matter reference list into individual ADR ids.
+fn parse_id_list(value: &str) -> Vec<String> {
+    value
+        .split([',', ' ', '\n', '\t'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.trim_matches(|c| c == '[' || c == ']' || c == '"' || c == '\'')
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Successor ids declared by an ADR (`successor` / `superseded-by` variants).
+fn successor_ids(doc: &AnalyzedDocument) -> Vec<String> {
+    SUCCESSOR_KEYS
+        .iter()
+        .filter_map(|k| doc.parsed.front_matter.get(*k))
+        .flat_map(|v| parse_id_list(v))
+        .collect()
+}
+
+/// Lexically normalize a relative path, resolving `.` and `..` without
+/// touching the filesystem. Local copy of the traceability normalization so
+/// this module stays independent of `trace.rs`.
+fn lexical_normalize(path: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for comp in path.components() {
+        use std::path::Component;
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.last().is_some_and(|p| p != "..") {
+                    parts.pop();
+                } else {
+                    parts.push("..".to_string());
+                }
+            }
+            Component::Normal(s) => parts.push(s.to_string_lossy().to_string()),
+            Component::RootDir | Component::Prefix(_) => {
+                parts.push(comp.as_os_str().to_string_lossy().to_string());
+            }
+        }
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    parts.join("/")
+}
+
+/// Resolve a markdown link target from `source_rel` to a repo-relative path.
+/// Returns `None` for external links, pure anchors, empty targets, or paths
+/// that escape the repository root.
+fn resolve_link_target(source_rel: &str, target: &str) -> Option<String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return None;
+    }
+    if target.starts_with("http://")
+        || target.starts_with("https://")
+        || target.starts_with("mailto:")
+    {
+        return None;
+    }
+    if target.starts_with('#') {
+        return None;
+    }
+    let (file_part, _) = match target.split_once('#') {
+        Some((f, a)) => (f, Some(a)),
+        None => (target, None),
+    };
+    let file_part = file_part.trim();
+    if file_part.is_empty() {
+        return None;
+    }
+    let base = Path::new(source_rel)
+        .parent()
+        .unwrap_or_else(|| Path::new(""));
+    let normalized = lexical_normalize(&base.join(file_part));
+    if normalized.is_empty() || normalized.starts_with("..") || Path::new(&normalized).is_absolute()
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
 pub fn check_adr(
     contract: &Contract,
     documents: &[AnalyzedDocument],
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    // Global ADR index (all ADR-like types) for DOC107 link resolution.
+    let mut adr_rel_to_status: BTreeMap<String, String> = BTreeMap::new();
+    for doc in documents {
+        let is_adr = doc.document_type.as_deref().is_some_and(|t| {
+            contract
+                .document_type(t)
+                .is_some_and(|dt| is_adr_type(&dt.name))
+        });
+        if !is_adr {
+            continue;
+        }
+        let status = doc
+            .parsed
+            .front_matter
+            .get("status")
+            .map(|s| s.trim().to_lowercase())
+            .unwrap_or_default();
+        adr_rel_to_status.insert(doc.rel.clone(), status);
+    }
+
+    // DOC107: any document linking to a deprecated/superseded/rejected ADR.
+    for doc in documents {
+        for link in &doc.parsed.links {
+            let Some(normalized) = resolve_link_target(&doc.rel, &link.target) else {
+                continue;
+            };
+            if let Some(status) = adr_rel_to_status.get(&normalized) {
+                if is_retired_status(status) {
+                    diagnostics.push(Diagnostic {
+                        id: "DOC107".to_string(),
+                        severity: Severity::Error,
+                        message: format!(
+                            "link from '{}' targets retired ADR '{normalized}' (status '{status}')",
+                            doc.rel
+                        ),
+                        document_type: doc.document_type.clone(),
+                        path: doc.rel.clone(),
+                        line: Some(link.line),
+                        column: None,
+                        contract_ref: None,
+                        expected: Some("link to the current ADR".to_string()),
+                        actual: Some(format!("{normalized} ({status})")),
+                        remediation: Some(
+                            "Link to the current (successor) ADR instead.".to_string(),
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
     for dt in &contract.document_types {
         if !is_adr_type(&dt.name) {
             continue;
@@ -68,6 +223,45 @@ pub fn check_adr(
                 }
                 ids.insert(id.clone());
                 id_to_path.insert(id, doc.rel.clone());
+            }
+        }
+
+        // DOC105: a superseded ADR must name an existing successor ADR.
+        for doc in &adrs {
+            let status = doc
+                .parsed
+                .front_matter
+                .get("status")
+                .map(|s| s.trim().to_lowercase())
+                .unwrap_or_default();
+            if status != "superseded" {
+                continue;
+            }
+            let successors = successor_ids(doc);
+            let has_live = successors.iter().any(|s| ids.contains(s));
+            if !has_live {
+                diagnostics.push(Diagnostic {
+                    id: "DOC105".to_string(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "superseded ADR '{}' must declare an existing successor",
+                        doc.rel
+                    ),
+                    document_type: Some(dt.name.clone()),
+                    path: doc.rel.clone(),
+                    line: Some(1),
+                    column: None,
+                    contract_ref: None,
+                    expected: Some("existing successor ADR id".to_string()),
+                    actual: Some(if successors.is_empty() {
+                        "no successor declared".to_string()
+                    } else {
+                        successors.join(", ")
+                    }),
+                    remediation: Some(
+                        "Add 'successor: <ADR-id>' pointing at an existing ADR.".to_string(),
+                    ),
+                });
             }
         }
 
@@ -141,5 +335,212 @@ pub fn check_adr(
                 }
             }
         }
+
+        // DOC106: successor cycles of length > 1 via DFS over successor edges.
+        let mut adjacency: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for doc in &adrs {
+            let Some(raw_id) = doc.parsed.front_matter.get("id") else {
+                continue;
+            };
+            let id = raw_id.trim().to_string();
+            if id.is_empty() || !ids.contains(&id) {
+                continue;
+            }
+            let edges: Vec<String> = successor_ids(doc)
+                .into_iter()
+                .filter(|t| ids.contains(t) && t != &id)
+                .collect();
+            adjacency.insert(id, edges);
+        }
+        let in_cycle = find_cycle_members(&adjacency);
+        for id in &in_cycle {
+            if let Some(rel) = id_to_path.get(id) {
+                diagnostics.push(Diagnostic {
+                    id: "DOC106".to_string(),
+                    severity: Severity::Error,
+                    message: format!("ADR successor cycle detected involving '{id}' ({rel})"),
+                    document_type: Some(dt.name.clone()),
+                    path: rel.clone(),
+                    line: Some(1),
+                    column: None,
+                    contract_ref: None,
+                    expected: Some("acyclic successor relation".to_string()),
+                    actual: Some(format!("cycle involving {id}")),
+                    remediation: Some("Break the successor cycle.".to_string()),
+                });
+            }
+        }
+    }
+}
+
+/// DFS over successor edges; returns the sorted set of ADR ids that lie on a
+/// directed cycle of length > 1. Self-edges are ignored here (reported as
+/// length-1 cycles by the caller).
+fn find_cycle_members(adjacency: &BTreeMap<String, Vec<String>>) -> BTreeSet<String> {
+    let mut state: BTreeMap<&str, u8> = BTreeMap::new();
+    let mut stack: Vec<&str> = Vec::new();
+    let mut in_cycle: BTreeSet<String> = BTreeSet::new();
+
+    fn dfs<'a>(
+        node: &'a str,
+        adjacency: &'a BTreeMap<String, Vec<String>>,
+        state: &mut BTreeMap<&'a str, u8>,
+        stack: &mut Vec<&'a str>,
+        in_cycle: &mut BTreeSet<String>,
+    ) {
+        state.insert(node, 1);
+        stack.push(node);
+        if let Some(neighbors) = adjacency.get(node) {
+            for neighbor in neighbors {
+                let neighbor: &'a str = adjacency
+                    .get_key_value(neighbor)
+                    .map(|(k, _)| k.as_str())
+                    .unwrap_or(neighbor.as_str());
+                match state.get(neighbor).copied().unwrap_or(0) {
+                    0 => dfs(neighbor, adjacency, state, stack, in_cycle),
+                    1 => {
+                        if let Some(pos) = stack.iter().position(|s| *s == neighbor) {
+                            let cycle = &stack[pos..];
+                            if cycle.len() > 1 {
+                                for id in cycle {
+                                    in_cycle.insert((*id).to_string());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        stack.pop();
+        state.insert(node, 2);
+    }
+
+    let keys: Vec<String> = adjacency.keys().cloned().collect();
+    for key in &keys {
+        let key_ref: &str = adjacency
+            .get_key_value(key)
+            .map(|(k, _)| k.as_str())
+            .unwrap_or(key.as_str());
+        if state.get(key_ref).copied().unwrap_or(0) == 0 {
+            dfs(key_ref, adjacency, &mut state, &mut stack, &mut in_cycle);
+        }
+    }
+    in_cycle
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markdown::parse_markdown;
+    use std::path::PathBuf;
+
+    fn test_contract() -> Contract {
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "documentTypes": [
+                {"name": "adr", "paths": ["docs/adr/*.md"]}
+            ]
+        }))
+        .expect("test contract")
+    }
+
+    fn make_doc(rel: &str, doc_type: &str, md: &str) -> AnalyzedDocument {
+        AnalyzedDocument {
+            path: PathBuf::from(rel),
+            rel: rel.to_string(),
+            document_type: Some(doc_type.to_string()),
+            parsed: parse_markdown(md),
+        }
+    }
+
+    #[test]
+    fn superseded_without_successor_emits_doc105() {
+        let contract = test_contract();
+        let doc = make_doc(
+            "docs/adr/0001-old.md",
+            "adr",
+            "---\nid: ADR-1\nstatus: superseded\n---\n\n# Title\n\nbody\n",
+        );
+        let docs = vec![doc];
+        let mut diagnostics = Vec::new();
+        check_adr(&contract, &docs, &mut diagnostics);
+        assert!(
+            diagnostics.iter().any(|d| d.id == "DOC105"),
+            "expected DOC105, got {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn superseded_with_successor_is_clean_for_doc105() {
+        let contract = test_contract();
+        let old = make_doc(
+            "docs/adr/0001-old.md",
+            "adr",
+            "---\nid: ADR-1\nstatus: superseded\nsuccessor: ADR-2\n---\n\n# Title\n\nbody\n",
+        );
+        let new = make_doc(
+            "docs/adr/0002-new.md",
+            "adr",
+            "---\nid: ADR-2\nstatus: accepted\n---\n\n# Title\n\nbody\n",
+        );
+        let docs = vec![old, new];
+        let mut diagnostics = Vec::new();
+        check_adr(&contract, &docs, &mut diagnostics);
+        assert!(
+            !diagnostics.iter().any(|d| d.id == "DOC105"),
+            "unexpected DOC105, got {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn link_to_deprecated_adr_emits_doc107() {
+        let contract = test_contract();
+        let target = make_doc(
+            "docs/adr/0001-old.md",
+            "adr",
+            "---\nid: ADR-1\nstatus: deprecated\n---\n\n# Title\n\nbody\n",
+        );
+        let linker = make_doc(
+            "docs/adr/0002-new.md",
+            "adr",
+            "---\nid: ADR-2\nstatus: proposed\n---\n\n# Title\n\nSee [old](0001-old.md).\n",
+        );
+        let docs = vec![target, linker];
+        let mut diagnostics = Vec::new();
+        check_adr(&contract, &docs, &mut diagnostics);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.id == "DOC107" && d.path == "docs/adr/0002-new.md"),
+            "expected DOC107 on linker, got {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn successor_two_cycle_emits_doc106_for_both() {
+        let contract = test_contract();
+        let a = make_doc(
+            "docs/adr/0001-a.md",
+            "adr",
+            "---\nid: ADR-A\nstatus: proposed\nsuccessor: ADR-B\n---\n\n# Title\n\nbody\n",
+        );
+        let b = make_doc(
+            "docs/adr/0002-b.md",
+            "adr",
+            "---\nid: ADR-B\nstatus: proposed\nsuccessor: ADR-A\n---\n\n# Title\n\nbody\n",
+        );
+        let docs = vec![a, b];
+        let mut diagnostics = Vec::new();
+        check_adr(&contract, &docs, &mut diagnostics);
+        let cycle: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.id == "DOC106" && d.message.contains("cycle"))
+            .collect();
+        assert_eq!(
+            cycle.len(),
+            2,
+            "expected 2 cycle DOC106, got {diagnostics:?}"
+        );
     }
 }

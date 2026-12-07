@@ -74,8 +74,8 @@ pub fn resolve_base(root: &Path, base: &str) -> Result<String, GitError> {
 ///
 /// - `base` must resolve; otherwise [`GitError::UnknownBase`].
 /// - `head=None` means the current worktree including staged changes
-///   (`git diff base --name-status -z` plus untracked handling is out of
-///   scope for P0; staged+unstaged tracked changes are covered).
+///   (`git diff base --name-status -z`) plus untracked files (via
+///   `git ls-files --others --exclude-standard -z`, reported as Added).
 pub fn compute_changes(
     root: &Path,
     base: Option<&str>,
@@ -97,19 +97,7 @@ pub fn compute_changes(
         owned.push(h.to_string());
     }
     let arg_refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-    let out = String::from_utf8_lossy(
-        &Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .arg("-c")
-            .arg("core.quotepath=false")
-            .arg("--no-pager")
-            .args(&arg_refs)
-            .output()
-            .map_err(|e| GitError::Command(format!("failed to spawn git: {e}")))?
-            .stdout,
-    )
-    .to_string();
+    let out = git(root, &arg_refs)?;
     // -z output: STATUS\0PATH\0STATUS\0PATH\0...
     let mut changes = Vec::new();
     let mut parts = out.split('\0');
@@ -132,6 +120,141 @@ pub fn compute_changes(
             status: st,
         });
     }
+    // Worktree diffs (head=None) also surface untracked files as Added so
+    // new documents cannot slip past change obligations. Fail-soft: if the
+    // untracked listing fails, keep the tracked diff rather than erroring.
+    if head.is_none() {
+        if let Ok(untracked) = git(root, &["ls-files", "--others", "--exclude-standard", "-z"]) {
+            for p in untracked.split('\0') {
+                if p.is_empty() {
+                    continue;
+                }
+                if changes.iter().any(|c| c.path == p) {
+                    continue;
+                }
+                changes.push(FileChange {
+                    path: p.to_string(),
+                    status: ChangeStatus::Added,
+                });
+            }
+        }
+    }
     changes.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(changes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git_available() -> bool {
+        Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    fn git_run(root: &Path, args: &[&str]) -> bool {
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .arg("-c")
+            .arg("core.quotepath=false")
+            .args(args)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    fn init_repo_with_commit() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
+        let dir = tempfile::tempdir().ok()?;
+        let root = dir.path().to_path_buf();
+        if !git_run(&root, &["init", "-q"]) {
+            return None;
+        }
+        std::fs::create_dir_all(root.join("docs")).ok()?;
+        std::fs::create_dir_all(root.join("src")).ok()?;
+        std::fs::write(root.join("src/app.rs"), "fn main() {}\n").ok()?;
+        std::fs::write(root.join("docs/guide.md"), "# Guide\n\nhello world\n").ok()?;
+        if !git_run(&root, &["add", "."]) {
+            return None;
+        }
+        if !git_run(
+            &root,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@test",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        ) {
+            return None;
+        }
+        Some((dir, root))
+    }
+
+    #[test]
+    fn unknown_base_fails_closed() {
+        if !git_available() {
+            return;
+        }
+        let Some((_dir, root)) = init_repo_with_commit() else {
+            return;
+        };
+        let err = compute_changes(&root, Some("nonexistent-base-xyz"), None).unwrap_err();
+        assert!(matches!(err, GitError::UnknownBase(_)));
+    }
+
+    #[test]
+    fn untracked_files_are_reported_as_added() {
+        if !git_available() {
+            return;
+        }
+        let Some((_dir, root)) = init_repo_with_commit() else {
+            return;
+        };
+        std::fs::write(root.join("docs/new.md"), "# New\n").unwrap();
+        let changes = compute_changes(&root, Some("HEAD"), None).unwrap();
+        let hit = changes
+            .iter()
+            .find(|c| c.path == "docs/new.md")
+            .unwrap_or_else(|| panic!("untracked docs/new.md missing: {changes:?}"));
+        assert_eq!(hit.status, ChangeStatus::Added);
+    }
+
+    #[test]
+    fn commit_to_commit_diff_excludes_untracked() {
+        if !git_available() {
+            return;
+        }
+        let Some((_dir, root)) = init_repo_with_commit() else {
+            return;
+        };
+        // Second commit so HEAD~1 -> HEAD is a valid commit range.
+        std::fs::write(root.join("src/app.rs"), "fn main() { println!(1); }\n").unwrap();
+        assert!(git_run(&root, &["add", "."]));
+        assert!(git_run(
+            &root,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@test",
+                "commit",
+                "-qm",
+                "second",
+            ],
+        ));
+        std::fs::write(root.join("docs/untracked.md"), "# U\n").unwrap();
+        let changes = compute_changes(&root, Some("HEAD~1"), Some("HEAD")).unwrap();
+        assert!(
+            changes.iter().all(|c| c.path != "docs/untracked.md"),
+            "commit-range diff must not include untracked files: {changes:?}"
+        );
+        assert!(changes.iter().any(|c| c.path == "src/app.rs"));
+    }
 }
