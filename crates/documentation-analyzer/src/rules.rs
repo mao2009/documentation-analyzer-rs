@@ -226,6 +226,41 @@ fn check_one(
         }
     }
 
+    // DOC002: allowed sections (alias-aware, case-insensitive). When
+    // `allowedSections` is Some, any section whose canonical name is in
+    // neither requiredSections nor allowedSections is not permitted.
+    if let Some(allowed) = &dt.allowed_sections {
+        let mut permitted: BTreeSet<String> = BTreeSet::new();
+        for req in &dt.required_sections {
+            permitted.insert(normalize_heading(&canonical_of(req)));
+        }
+        for item in allowed {
+            permitted.insert(normalize_heading(&canonical_of(item)));
+        }
+        for s in &doc.parsed.sections {
+            let canon = canonical_of(&s.title);
+            if !permitted.contains(&normalize_heading(&canon)) {
+                diagnostics.push(Diagnostic {
+                    id: "DOC002".to_string(),
+                    severity: Severity::Error,
+                    message: format!("section '{canon}' not permitted in {}", doc.rel),
+                    document_type: Some(dt.name.clone()),
+                    path: doc.rel.clone(),
+                    line: Some(s.line),
+                    column: None,
+                    contract_ref: Some(format!("documentTypes[{}].allowedSections", dt.name)),
+                    expected: Some(
+                        "a section listed in requiredSections/allowedSections".to_string(),
+                    ),
+                    actual: Some(canon),
+                    remediation: Some(
+                        "Remove the section or add it to allowedSections.".to_string(),
+                    ),
+                });
+            }
+        }
+    }
+
     // DOC012: section order.
     if let Some(expected_order) = &dt.section_order {
         let canon_expected: Vec<String> = expected_order.iter().map(|s| canonical_of(s)).collect();
@@ -442,5 +477,155 @@ fn contains_placeholder(body: &str, ph: &str) -> bool {
         false
     } else {
         body.contains(ph)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markdown::parse_markdown;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    fn make_contract(
+        required: &[&str],
+        allowed: Option<&[&str]>,
+        aliases: &[(&str, &[&str])],
+    ) -> Contract {
+        let mut section_aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (canon, alias_list) in aliases {
+            section_aliases.insert(
+                (*canon).to_string(),
+                alias_list.iter().map(|s| (*s).to_string()).collect(),
+            );
+        }
+        let dt = documentation_contract::DocumentType {
+            name: "spec".to_string(),
+            paths: vec!["docs/*.md".to_string()],
+            exclude: Vec::new(),
+            filename_pattern: None,
+            required_sections: required.iter().map(|s| (*s).to_string()).collect(),
+            allowed_sections: allowed.map(|items| items.iter().map(|s| (*s).to_string()).collect()),
+            section_order: None,
+            required_metadata: Vec::new(),
+            allowed_statuses: None,
+            status_transitions: None,
+            unique_ids: false,
+            allow_empty_sections: true,
+            section_aliases,
+            banned_placeholders: vec!["ZZZ-NEVER-MATCHES-PLACEHOLDER".to_string()],
+            id_pattern: None,
+        };
+        Contract {
+            schema_version: 1,
+            document_types: vec![dt],
+            change_requirements: Vec::new(),
+            protected: documentation_contract::ProtectedConfig::default(),
+            exceptions: Vec::new(),
+            over_documentation: None,
+        }
+    }
+
+    fn make_doc(rel: &str, body: &str) -> AnalyzedDocument {
+        AnalyzedDocument {
+            path: PathBuf::from(rel),
+            rel: rel.to_string(),
+            document_type: Some("spec".to_string()),
+            parsed: parse_markdown(body),
+        }
+    }
+
+    fn not_permitted(diags: &[Diagnostic]) -> Vec<&Diagnostic> {
+        diags
+            .iter()
+            .filter(|d| d.id == "DOC002" && d.message.contains("not permitted"))
+            .collect()
+    }
+
+    #[test]
+    fn extra_section_flagged_when_allowed_sections_set() {
+        let contract = make_contract(&["Overview"], Some(&["Details"]), &[]);
+        let doc = make_doc(
+            "docs/a.md",
+            "# Title\n\n## Overview\n\ncontent here\n\n## Details\n\nmore content\n\n## Extra\n\nsurprise\n",
+        );
+        let mut diags = Vec::new();
+        check_documents(Path::new("."), &contract, &[doc], &mut diags);
+        let flagged = not_permitted(&diags);
+        assert_eq!(
+            flagged.len(),
+            1,
+            "expected one not-permitted diagnostic: {diags:#?}"
+        );
+        assert_eq!(flagged[0].severity, Severity::Error);
+        assert!(flagged[0].path.contains("docs/a.md"));
+    }
+
+    #[test]
+    fn required_and_allowed_sections_pass() {
+        let contract = make_contract(&["Overview"], Some(&["Details"]), &[]);
+        let doc = make_doc(
+            "docs/a.md",
+            "# Title\n\n## Overview\n\ncontent here\n\n## Details\n\nmore content\n",
+        );
+        let mut diags = Vec::new();
+        check_documents(Path::new("."), &contract, &[doc], &mut diags);
+        assert!(
+            not_permitted(&diags).is_empty(),
+            "unexpected diagnostics: {diags:#?}"
+        );
+    }
+
+    #[test]
+    fn allowed_sections_none_means_no_restriction() {
+        let contract = make_contract(&["Overview"], None, &[]);
+        let doc = make_doc(
+            "docs/a.md",
+            "# Title\n\n## Overview\n\ncontent here\n\n## Anything\n\nfree text\n",
+        );
+        let mut diags = Vec::new();
+        check_documents(Path::new("."), &contract, &[doc], &mut diags);
+        assert!(
+            not_permitted(&diags).is_empty(),
+            "unexpected diagnostics: {diags:#?}"
+        );
+    }
+
+    #[test]
+    fn allowed_sections_alias_aware() {
+        let contract = make_contract(&["Overview"], Some(&[]), &[("Overview", &["Intro"])]);
+        // Alias of a required section resolves to its canonical name.
+        let doc = make_doc("docs/a.md", "# Title\n\n## Intro\n\ncontent here\n");
+        let mut diags = Vec::new();
+        check_documents(
+            Path::new("."),
+            &contract,
+            std::slice::from_ref(&doc),
+            &mut diags,
+        );
+        assert!(
+            not_permitted(&diags).is_empty(),
+            "alias should be permitted: {diags:#?}"
+        );
+        // Canonical matching is case-insensitive.
+        let doc2 = make_doc("docs/b.md", "# Title\n\n## overview\n\ncontent here\n");
+        let mut diags2 = Vec::new();
+        check_documents(Path::new("."), &contract, &[doc2], &mut diags2);
+        assert!(
+            not_permitted(&diags2).is_empty(),
+            "case should be ignored: {diags2:#?}"
+        );
+        // Alias of an allowed (non-required) section is permitted.
+        let contract2 = make_contract(&["Overview"], Some(&["Summary"]), &[("Summary", &["TlDr"])]);
+        let doc3 = make_doc(
+            "docs/c.md",
+            "# Title\n\n## Overview\n\ncontent\n\n## tldr\n\ncontent\n",
+        );
+        let mut diags3 = Vec::new();
+        check_documents(Path::new("."), &contract2, &[doc3], &mut diags3);
+        assert!(
+            not_permitted(&diags3).is_empty(),
+            "allowed alias should pass: {diags3:#?}"
+        );
     }
 }

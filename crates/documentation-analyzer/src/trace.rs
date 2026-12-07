@@ -33,11 +33,18 @@ pub fn check_traceability(
             if target.is_empty() {
                 continue; // handled by DOC009-empty in rules.rs
             }
+            // External links are never fetched (no network by default).
+            // http/https/mailto keep their historical prefix check; any other
+            // URI scheme (ftp:, tel:, data:, file:, custom:, ...) is also
+            // treated as external and skipped.
             if target.starts_with("http://")
                 || target.starts_with("https://")
                 || target.starts_with("mailto:")
             {
                 continue; // external: no network by default
+            }
+            if link_scheme(target).is_some() {
+                continue; // external-skipped: non-local scheme
             }
             if target.starts_with('#') {
                 // In-document anchor.
@@ -63,10 +70,13 @@ pub fn check_traceability(
                 }
                 continue;
             }
-            let (file_part, anchor) = match target.split_once('#') {
+            let (raw_file_part, anchor) = match target.split_once('#') {
                 Some((f, a)) => (f, Some(a)),
                 None => (target, None),
             };
+            // Strip URL query strings (?..) before file resolution so
+            // `doc.md?x=1` and `doc.md?x=1#anchor` resolve to `doc.md`.
+            let file_part = raw_file_part.split('?').next().unwrap_or("");
             if file_part.is_empty() {
                 continue;
             }
@@ -139,6 +149,35 @@ pub fn check_traceability(
     }
 }
 
+/// Returns the URI scheme (lowercased) when `target` starts with
+/// `<scheme>:` per RFC 3986 (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`).
+/// Query (`?...`) and fragment (`#...`) suffixes are ignored for detection.
+/// Bare relative paths (`docs/a.md`, `./a.md`, `../a.md`, `#anchor`, `/x`)
+/// have no scheme and return `None`.
+fn link_scheme(target: &str) -> Option<String> {
+    let end = target
+        .find(['?', '#'])
+        .map_or(target.len(), |i| i.min(target.len()));
+    let head = &target[..end];
+    let (scheme, _) = head.split_once(':')?;
+    // A colon preceded by `/` belongs to the path (or port), not a scheme.
+    if scheme.contains('/') {
+        return None;
+    }
+    let mut chars = scheme.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    if !scheme
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
+    {
+        return None;
+    }
+    Some(scheme.to_ascii_lowercase())
+}
+
 /// Lexically normalize a relative path, resolving `.` and `..` without
 /// touching the filesystem (symlinks are never followed by the walker, and
 /// targets are verified with `root.join(normalized).is_file()`).
@@ -181,4 +220,132 @@ fn anchor_exists(sections: &[crate::markdown::Section], anchor: &str) -> bool {
             || normalize_heading(&s.title) == want_raw
             || normalize_heading(&s.title).replace(' ', "-") == anchor.to_lowercase()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markdown::parse_markdown;
+    use std::path::PathBuf;
+
+    fn test_contract() -> Contract {
+        Contract {
+            schema_version: 1,
+            document_types: Vec::new(),
+            change_requirements: Vec::new(),
+            protected: documentation_contract::ProtectedConfig::default(),
+            exceptions: Vec::new(),
+            over_documentation: None,
+        }
+    }
+
+    fn classified_doc(rel: &str, body: &str) -> AnalyzedDocument {
+        AnalyzedDocument {
+            path: PathBuf::from(rel),
+            rel: rel.to_string(),
+            document_type: Some("spec".to_string()),
+            parsed: parse_markdown(body),
+        }
+    }
+
+    fn doc009(diags: &[Diagnostic]) -> Vec<&Diagnostic> {
+        diags.iter().filter(|d| d.id == "DOC009").collect()
+    }
+
+    #[test]
+    fn query_string_stripped_before_file_resolution() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("other.md"), "# Other\n").expect("write target");
+        let doc = classified_doc("a.md", "see [other](other.md?foo=bar)\n");
+        let target = classified_doc("other.md", "# Other\n");
+        let mut diags = Vec::new();
+        check_traceability(dir.path(), &test_contract(), &[doc, target], &mut diags);
+        assert!(
+            doc009(&diags).is_empty(),
+            "query link should resolve: {diags:#?}"
+        );
+    }
+
+    #[test]
+    fn query_and_fragment_resolve_to_file_and_anchor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("other.md"),
+            "# Other\n\n## Details\n\ntext\n",
+        )
+        .expect("write target");
+        let target = classified_doc("other.md", "# Other\n\n## Details\n\ntext\n");
+        let doc = classified_doc("a.md", "see [d](other.md?x=1#details)\n");
+        let mut diags = Vec::new();
+        check_traceability(dir.path(), &test_contract(), &[doc, target], &mut diags);
+        assert!(
+            doc009(&diags).is_empty(),
+            "query+fragment link should resolve: {diags:#?}"
+        );
+        // A query string does not hide a genuinely missing file.
+        let missing = classified_doc("a.md", "see [m](missing.md?x=1)\n");
+        let mut diags2 = Vec::new();
+        check_traceability(dir.path(), &test_contract(), &[missing], &mut diags2);
+        assert_eq!(doc009(&diags2).len(), 1);
+    }
+
+    #[test]
+    fn non_http_schemes_skipped_as_external() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc = classified_doc(
+            "a.md",
+            "a [a](ftp://example.com/x.md) b [b](tel:+123) c [c](data:text/plain,hi) d [d](file:///etc/passwd) e [e](custom-thing:payload)\n",
+        );
+        let mut diags = Vec::new();
+        check_traceability(dir.path(), &test_contract(), &[doc], &mut diags);
+        assert!(
+            doc009(&diags).is_empty(),
+            "schemed links should be external-skipped: {diags:#?}"
+        );
+    }
+
+    #[test]
+    fn parent_escape_stays_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc = classified_doc("docs/a.md", "see [x](../../outside.md)\n");
+        let mut diags = Vec::new();
+        check_traceability(dir.path(), &test_contract(), &[doc], &mut diags);
+        let found = doc009(&diags);
+        assert_eq!(found.len(), 1, "expected escape error: {diags:#?}");
+        assert!(found[0].message.contains("escapes"));
+        // A query suffix does not smuggle an escape past the guard.
+        let doc2 = classified_doc("docs/a.md", "see [x](../../outside.md?x=1)\n");
+        let mut diags2 = Vec::new();
+        check_traceability(dir.path(), &test_contract(), &[doc2], &mut diags2);
+        let found2 = doc009(&diags2);
+        assert_eq!(found2.len(), 1, "expected escape error: {diags2:#?}");
+        assert!(found2[0].message.contains("escapes"));
+    }
+
+    #[test]
+    fn legit_parent_traversal_still_resolves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("docs")).expect("mkdir docs");
+        std::fs::write(dir.path().join("sibling.md"), "# Sibling\n").expect("write target");
+        let doc = classified_doc("docs/a.md", "see [s](../sibling.md)\n");
+        let target = classified_doc("sibling.md", "# Sibling\n");
+        let mut diags = Vec::new();
+        check_traceability(dir.path(), &test_contract(), &[doc, target], &mut diags);
+        assert!(
+            doc009(&diags).is_empty(),
+            "legit parent traversal should resolve: {diags:#?}"
+        );
+    }
+
+    #[test]
+    fn link_scheme_detection() {
+        assert_eq!(link_scheme("ftp://example.com/x"), Some("ftp".to_string()));
+        assert_eq!(link_scheme("TEL:+123"), Some("tel".to_string()));
+        assert_eq!(link_scheme("file:///etc/passwd"), Some("file".to_string()));
+        assert_eq!(link_scheme("other.md"), None);
+        assert_eq!(link_scheme("other.md?x=1"), None);
+        assert_eq!(link_scheme("other.md#sec"), None);
+        assert_eq!(link_scheme("#sec"), None);
+        assert_eq!(link_scheme("./a/b.md"), None);
+    }
 }
