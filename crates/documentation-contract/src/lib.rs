@@ -160,6 +160,28 @@ pub fn validate_contract(contract: &Contract) -> Result<(), ContractError> {
             "documentTypes must not be empty".to_string(),
         ));
     }
+    {
+        let mut seen = std::collections::HashSet::new();
+        for dt in &contract.document_types {
+            if !seen.insert(dt.name.as_str()) {
+                return Err(ContractError::Invalid(format!(
+                    "duplicate documentType name '{}'",
+                    dt.name
+                )));
+            }
+        }
+    }
+    {
+        let mut seen = std::collections::HashSet::new();
+        for cr in &contract.change_requirements {
+            if !seen.insert(cr.id.as_str()) {
+                return Err(ContractError::Invalid(format!(
+                    "duplicate changeRequirement id '{}'",
+                    cr.id
+                )));
+            }
+        }
+    }
     for dt in &contract.document_types {
         if dt.name.trim().is_empty() {
             return Err(ContractError::Invalid(
@@ -281,6 +303,14 @@ pub fn validate_contract(contract: &Contract) -> Result<(), ContractError> {
                 )));
             }
         }
+        if let Some(name) = &cr.require.document_type {
+            if contract.document_type(name).is_none() {
+                return Err(ContractError::Invalid(format!(
+                    "changeRequirement '{}' references unknown documentType '{name}'",
+                    cr.id
+                )));
+            }
+        }
     }
     for p in &contract.protected.paths {
         if p.trim().is_empty() || p.contains("..") {
@@ -290,6 +320,27 @@ pub fn validate_contract(contract: &Contract) -> Result<(), ContractError> {
         }
         glob::Pattern::new(p)
             .map_err(|e| ContractError::Invalid(format!("invalid protected glob '{p}': {e}")))?;
+    }
+    {
+        let mut seen = std::collections::HashSet::new();
+        for p in &contract.protected.paths {
+            if !seen.insert(p.as_str()) {
+                return Err(ContractError::Invalid(format!(
+                    "duplicate protected.paths entry '{p}'"
+                )));
+            }
+        }
+    }
+    if let Some(over_doc) = &contract.over_documentation {
+        if let Some(allowed) = &over_doc.allowed_document_types {
+            for name in allowed {
+                if contract.document_type(name).is_none() {
+                    return Err(ContractError::Invalid(format!(
+                        "overDocumentation.allowedDocumentTypes references unknown documentType '{name}'"
+                    )));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -339,5 +390,74 @@ mod tests {
         let mut c = sample();
         c.document_types[0].paths = vec!["../secret/*.md".to_string()];
         assert!(validate_contract(&c).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_document_type_names() {
+        let mut c = sample();
+        c.document_types.push(c.document_types[0].clone());
+        let err = validate_contract(&c).unwrap_err().to_string();
+        assert!(err.contains("duplicate documentType"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn rejects_duplicate_change_requirement_ids() {
+        let mut c = sample();
+        c.change_requirements = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "req",
+                "when": { "paths": ["src/*.rs"] },
+                "require": { "documentType": "adr", "change": "added" }
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "req",
+                "when": { "paths": ["src/*.rs"] },
+                "require": { "documentType": "adr", "change": "added" }
+            }))
+            .unwrap(),
+        ];
+        let err = validate_contract(&c).unwrap_err().to_string();
+        assert!(
+            err.contains("duplicate changeRequirement"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_change_require_document_type() {
+        let mut c = sample();
+        c.change_requirements = vec![serde_json::from_value(serde_json::json!({
+            "id": "req",
+            "when": { "paths": ["src/*.rs"] },
+            "require": { "documentType": "missing", "change": "added" }
+        }))
+        .unwrap()];
+        let err = validate_contract(&c).unwrap_err().to_string();
+        assert!(err.contains("unknown documentType"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn rejects_unknown_over_documentation_document_type() {
+        let mut c = sample();
+        c.over_documentation = Some(
+            serde_json::from_value(serde_json::json!({
+                "allowedDocumentTypes": ["missing"]
+            }))
+            .unwrap(),
+        );
+        let err = validate_contract(&c).unwrap_err().to_string();
+        assert!(err.contains("allowedDocumentTypes"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn rejects_duplicate_protected_paths() {
+        let mut c = sample();
+        c.protected.paths = vec!["docs/locked.md".to_string(), "docs/locked.md".to_string()];
+        let err = validate_contract(&c).unwrap_err().to_string();
+        assert!(
+            err.contains("duplicate protected.paths"),
+            "unexpected: {err}"
+        );
     }
 }
