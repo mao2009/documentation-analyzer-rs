@@ -1,9 +1,10 @@
 //! Markdown parsing built on pulldown-cmark (never bare regex).
 //!
 //! Code blocks and HTML comments never contribute headings, sections, links,
-//! or IDs. Front matter is parsed with a safe YAML subset via serde_yaml;
-//! duplicate keys are resolved last-wins by serde_yaml and then flagged by
-//! the structure rules when ambiguous input is detected textually.
+//! or IDs. Front matter is parsed with a safe YAML subset via serde_yaml
+//! (which rejects duplicate keys, leaving the map empty); duplicate
+//! top-level keys are detected by a textual scan and exposed via
+//! `ParsedMarkdown::duplicate_keys`.
 
 use std::collections::BTreeMap;
 
@@ -15,6 +16,11 @@ pub struct ParsedMarkdown {
     pub front_matter: BTreeMap<String, String>,
     pub has_front_matter: bool,
     pub front_matter_raw: Option<String>,
+    /// Top-level YAML front-matter keys that appear more than once,
+    /// detected by a textual scan of the raw front matter (sorted,
+    /// deduplicated). Note serde_yaml rejects duplicate keys, so the
+    /// `front_matter` map may be empty when this is non-empty.
+    pub duplicate_keys: Vec<String>,
     pub sections: Vec<Section>,
     pub links: Vec<DocLink>,
     pub code_spans: Vec<String>,
@@ -76,6 +82,118 @@ pub fn split_front_matter(text: &str) -> (Option<String>, &str, bool) {
         }
         offset = next;
     }
+}
+
+/// Detect duplicate top-level YAML front-matter keys by a textual scan of
+/// the raw front-matter block (no YAML interpretation beyond line layout).
+///
+/// Only lines with no leading indent are considered; blank lines, comments,
+/// sequence items, and nested (indented) keys are ignored. The key is the
+/// text before the first `:` outside quotes, with surrounding quotes
+/// stripped. A key appearing more than once is reported once; the result is
+/// sorted for determinism.
+pub fn duplicate_top_level_keys(raw: &str) -> Vec<String> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for line in raw.split('\n') {
+        // Nested (indented) content never declares a top-level key.
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Comments, directives, and document markers carry no keys.
+        if trimmed.starts_with('#') || trimmed.starts_with("%...") {
+            continue;
+        }
+        if trimmed == "---" || trimmed == "..." || trimmed.starts_with('%') {
+            continue;
+        }
+        // Top-level sequence items (`- item`) are not mapping keys.
+        if trimmed == "-" || trimmed.starts_with("- ") || trimmed.starts_with("-\t") {
+            continue;
+        }
+        if let Some(key) = top_level_key(trimmed) {
+            *counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .filter_map(|(k, n)| if n > 1 { Some(k) } else { None })
+        .collect()
+}
+
+/// Extract the mapping key from a single non-indented front-matter line.
+/// Returns `None` when the line is not a `key:` mapping entry.
+fn top_level_key(line: &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b':' if !in_single && !in_double => {
+                let key = line[..i].trim();
+                if key.is_empty() {
+                    return None;
+                }
+                let after = &line[i + 1..];
+                // YAML mappings require whitespace or end-of-line after the
+                // colon; anything else (e.g. `http://x`) is not a key.
+                if !(after.is_empty()
+                    || after.starts_with(' ')
+                    || after.starts_with('\t')
+                    || after.starts_with('#'))
+                {
+                    i += 1;
+                    continue;
+                }
+                let mut key = key.to_string();
+                // Strip one pair of surrounding quotes, if present.
+                if key.len() >= 2
+                    && ((key.starts_with('\'') && key.ends_with('\''))
+                        || (key.starts_with('"') && key.ends_with('"')))
+                {
+                    key = key[1..key.len() - 1].trim().to_string();
+                    if key.is_empty() {
+                        return None;
+                    }
+                    return Some(key);
+                }
+                // Unquoted keys starting with YAML indicator characters are
+                // not plain mapping keys; ignore them.
+                if let Some(first) = key.chars().next() {
+                    if matches!(
+                        first,
+                        '-' | '?'
+                            | ':'
+                            | '{'
+                            | '}'
+                            | '['
+                            | ']'
+                            | ','
+                            | '&'
+                            | '*'
+                            | '#'
+                            | '!'
+                            | '|'
+                            | '>'
+                            | '@'
+                            | '`'
+                    ) {
+                        return None;
+                    }
+                }
+                return Some(key);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Parse markdown into sections/links/metadata. Headings inside fenced code
@@ -236,10 +354,16 @@ pub fn parse_markdown(text: &str) -> ParsedMarkdown {
         section_start_line,
     );
 
+    let duplicate_keys = fm_raw
+        .as_deref()
+        .map(duplicate_top_level_keys)
+        .unwrap_or_default();
+
     ParsedMarkdown {
         front_matter,
         has_front_matter: has_fm,
         front_matter_raw: fm_raw,
+        duplicate_keys,
         sections,
         links,
         code_spans,
@@ -300,5 +424,85 @@ mod tests {
         let md = "# Doc\r\n\r\n## Context\r\n\r\nbody\r\n";
         let parsed = parse_markdown(md);
         assert_eq!(parsed.sections.len(), 1);
+    }
+
+    #[test]
+    fn duplicate_front_matter_keys_are_detected_textually() {
+        let md = "---\nid: a\nstatus: proposed\nstatus: accepted\n---\n\n# Doc\n";
+        let parsed = parse_markdown(md);
+        assert!(parsed.has_front_matter);
+        assert_eq!(parsed.duplicate_keys, vec!["status".to_string()]);
+    }
+
+    #[test]
+    fn nested_front_matter_keys_do_not_count_as_duplicates() {
+        let md = "---\nstatus: proposed\nnested:\n  status: accepted\n---\n\n# Doc\n";
+        let parsed = parse_markdown(md);
+        assert!(parsed.duplicate_keys.is_empty());
+    }
+
+    #[test]
+    fn unclosed_fence_swallows_rest_of_input() {
+        // pulldown-cmark treats an unclosed fenced block as running to the
+        // end of input, so trailing headings/links must not leak out.
+        let md = "# Doc\n\n## Real\n\nbody\n\n```rust\n## Fake\n[leak](https://example.com)\n";
+        let parsed = parse_markdown(md);
+        let titles: Vec<_> = parsed.sections.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, vec!["Real"]);
+        assert!(parsed.links.is_empty());
+    }
+
+    #[test]
+    fn h4_h5_h6_are_tracked_with_levels() {
+        let md = "# Doc\n\n#### H4\n\ntext\n\n##### H5\n\ntext\n\n###### H6\n\ntext\n";
+        let parsed = parse_markdown(md);
+        let levels: Vec<(String, u8)> = parsed
+            .sections
+            .iter()
+            .map(|s| (s.title.clone(), s.level))
+            .collect();
+        assert_eq!(
+            levels,
+            vec![
+                ("H4".to_string(), 4),
+                ("H5".to_string(), 5),
+                ("H6".to_string(), 6),
+            ]
+        );
+    }
+
+    #[test]
+    fn setext_headings_produce_sections() {
+        // `---` underlines an H2 section; `===` underlines the H1 title.
+        let md = "# Doc\n\nMy Section\n---\n\nbody\n";
+        let parsed = parse_markdown(md);
+        assert_eq!(parsed.sections.len(), 1);
+        assert_eq!(parsed.sections[0].title, "My Section");
+        assert_eq!(parsed.sections[0].level, 2);
+
+        let md_title = "Doc Title\n===\n\nbody\n";
+        let parsed_title = parse_markdown(md_title);
+        assert!(parsed_title.sections.is_empty());
+    }
+
+    #[test]
+    fn unicode_headings_parse() {
+        let md = "# Doc\n\n## \u{80cc}\u{666f}\n\ntext \u{6df7}\u{5408} content\n";
+        let parsed = parse_markdown(md);
+        assert_eq!(parsed.sections.len(), 1);
+        assert_eq!(parsed.sections[0].title, "\u{80cc}\u{666f}");
+    }
+
+    #[test]
+    fn reference_definition_alone_emits_no_links() {
+        let md = "# Doc\n\n[foo]: /url\n";
+        let parsed = parse_markdown(md);
+        assert!(parsed.links.is_empty());
+
+        // Control: an actual reference use still emits a link.
+        let md_used = "# Doc\n\n[a][foo]\n\n[foo]: /url\n";
+        let parsed_used = parse_markdown(md_used);
+        assert_eq!(parsed_used.links.len(), 1);
+        assert_eq!(parsed_used.links[0].target, "/url");
     }
 }
