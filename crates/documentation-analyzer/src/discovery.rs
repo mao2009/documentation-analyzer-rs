@@ -381,7 +381,10 @@ mod tests {
         assert_eq!(fnv1a_hex(b"").len(), 16);
     }
 
-    #[cfg(unix)]
+    // Linux-only: APFS (macOS) and Windows cannot represent non-UTF-8
+    // names at all, so the collision path is unreachable there; the pure
+    // FNV-1a unit test above runs on every platform.
+    #[cfg(target_os = "linux")]
     #[test]
     fn non_utf8_paths_do_not_collide() {
         use std::ffi::OsString;
