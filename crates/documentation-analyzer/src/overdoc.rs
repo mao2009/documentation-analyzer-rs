@@ -55,8 +55,31 @@ pub fn check_over_documentation(
                 });
             }
         }
+        if let Some(max) = cfg.max_bytes_per_document {
+            // Per classified document: read the on-disk size via fs::metadata
+            // on the document path. Exceeding the budget is a DOC401 error.
+            // Unreadable files are ignored here (missing-file handling lives
+            // in discovery/analysis); only a measured over-budget size emits.
+            if let Ok(meta) = std::fs::metadata(&doc.path) {
+                let size = meta.len();
+                if size > max {
+                    diagnostics.push(Diagnostic {
+                        id: "DOC401".to_string(),
+                        severity: Severity::Error,
+                        message: format!("document '{}' is {size} bytes (limit {max})", doc.rel),
+                        document_type: Some(dt.clone()),
+                        path: doc.rel.clone(),
+                        line: None,
+                        column: None,
+                        contract_ref: Some("overDocumentation.maxBytesPerDocument".to_string()),
+                        expected: Some(format!("<= {max} bytes")),
+                        actual: Some(format!("{size} bytes")),
+                        remediation: Some("Split or trim the document.".to_string()),
+                    });
+                }
+            }
+        }
     }
-    let _ = cfg.max_bytes_per_document;
 }
 
 /// Budget on newly added documents in a diff (whitespace-only additions do
@@ -91,5 +114,105 @@ pub fn check_added_budget(
             actual: Some(format!("{added} added")),
             remediation: Some("Add only the documents this change needs.".to_string()),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markdown::parse_markdown;
+
+    fn over_contract(max_bytes: Option<u64>) -> Contract {
+        Contract {
+            schema_version: 1,
+            document_types: Vec::new(),
+            change_requirements: Vec::new(),
+            protected: documentation_contract::ProtectedConfig::default(),
+            exceptions: Vec::new(),
+            over_documentation: Some(documentation_contract::OverDocumentationConfig {
+                max_bytes_per_document: max_bytes,
+                max_sections_per_document: None,
+                max_added_documents: None,
+                allowed_document_types: None,
+            }),
+        }
+    }
+
+    fn sized_doc(path: &std::path::Path, rel: &str, classified: bool) -> AnalyzedDocument {
+        AnalyzedDocument {
+            path: path.to_path_buf(),
+            rel: rel.to_string(),
+            document_type: if classified {
+                Some("spec".to_string())
+            } else {
+                None
+            },
+            parsed: parse_markdown("# Title\n"),
+        }
+    }
+
+    fn bytes_diags(diags: &[Diagnostic]) -> Vec<&Diagnostic> {
+        diags
+            .iter()
+            .filter(|d| {
+                d.id == "DOC401"
+                    && d.contract_ref.as_deref() == Some("overDocumentation.maxBytesPerDocument")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn over_budget_file_emits_doc401_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("big.md");
+        std::fs::write(&file, vec![b'x'; 64]).expect("write file");
+        let doc = sized_doc(&file, "docs/big.md", true);
+        let mut diags = Vec::new();
+        check_over_documentation(&over_contract(Some(16)), &[doc], &mut diags);
+        let found = bytes_diags(&diags);
+        assert_eq!(found.len(), 1, "expected DOC401: {diags:#?}");
+        assert_eq!(found[0].severity, Severity::Error);
+    }
+
+    #[test]
+    fn within_budget_file_passes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("small.md");
+        std::fs::write(&file, vec![b'x'; 8]).expect("write file");
+        let doc = sized_doc(&file, "docs/small.md", true);
+        let mut diags = Vec::new();
+        check_over_documentation(&over_contract(Some(1024)), &[doc], &mut diags);
+        assert!(
+            bytes_diags(&diags).is_empty(),
+            "unexpected diagnostics: {diags:#?}"
+        );
+    }
+
+    #[test]
+    fn unclassified_documents_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("big.md");
+        std::fs::write(&file, vec![b'x'; 64]).expect("write file");
+        let doc = sized_doc(&file, "docs/big.md", false);
+        let mut diags = Vec::new();
+        check_over_documentation(&over_contract(Some(16)), &[doc], &mut diags);
+        assert!(
+            bytes_diags(&diags).is_empty(),
+            "unclassified docs are out of scope: {diags:#?}"
+        );
+    }
+
+    #[test]
+    fn no_budget_configured_means_no_check() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("big.md");
+        std::fs::write(&file, vec![b'x'; 4096]).expect("write file");
+        let doc = sized_doc(&file, "docs/big.md", true);
+        let mut diags = Vec::new();
+        check_over_documentation(&over_contract(None), &[doc], &mut diags);
+        assert!(
+            bytes_diags(&diags).is_empty(),
+            "unexpected diagnostics: {diags:#?}"
+        );
     }
 }
