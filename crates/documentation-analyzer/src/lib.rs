@@ -123,9 +123,12 @@ pub fn analyze(
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
     for f in &files {
-        let text = match std::fs::read_to_string(&f.path) {
-            Ok(t) => t,
-            Err(e) => {
+        // Bounded read: symlink refusal, metadata size pre-check, capped
+        // read, binary (NUL) probe, then UTF-8 validation. Every
+        // unanalyzable case is an explicit deterministic error below.
+        let text = match discovery::read_document_text(&f.path) {
+            discovery::DocumentReadOutcome::Text(t) => t,
+            discovery::DocumentReadOutcome::Io(e) => {
                 diagnostics.push(Diagnostic {
                     id: "DOC006".to_string(),
                     severity: Severity::Error,
@@ -141,25 +144,44 @@ pub fn analyze(
                 });
                 continue;
             }
+            discovery::DocumentReadOutcome::NotText { reason } => {
+                diagnostics.push(Diagnostic {
+                    id: "DOC006".to_string(),
+                    severity: Severity::Error,
+                    message: format!("not a text document: {reason}"),
+                    document_type: f.document_type.clone(),
+                    path: f.rel.clone(),
+                    line: None,
+                    column: None,
+                    contract_ref: None,
+                    expected: Some("UTF-8 text without NUL bytes".to_string()),
+                    actual: Some(reason),
+                    remediation: Some("Ensure the file is UTF-8 text and readable.".to_string()),
+                });
+                continue;
+            }
+            discovery::DocumentReadOutcome::TooLarge { actual } => {
+                diagnostics.push(Diagnostic {
+                    id: "DOC401".to_string(),
+                    severity: Severity::Error,
+                    message: "document exceeds 2 MiB size guard".to_string(),
+                    document_type: f.document_type.clone(),
+                    path: f.rel.clone(),
+                    line: None,
+                    column: None,
+                    contract_ref: None,
+                    expected: Some("<= 2097152 bytes".to_string()),
+                    actual: Some(format!(
+                        "{} bytes",
+                        actual.unwrap_or(discovery::MAX_DOCUMENT_BYTES + 1)
+                    )),
+                    remediation: Some(
+                        "Split the document or request an explicit exception.".to_string(),
+                    ),
+                });
+                continue;
+            }
         };
-        if text.len() > 2 * 1024 * 1024 {
-            diagnostics.push(Diagnostic {
-                id: "DOC401".to_string(),
-                severity: Severity::Error,
-                message: "document exceeds 2 MiB size guard".to_string(),
-                document_type: f.document_type.clone(),
-                path: f.rel.clone(),
-                line: None,
-                column: None,
-                contract_ref: None,
-                expected: Some("<= 2097152 bytes".to_string()),
-                actual: Some(format!("{} bytes", text.len())),
-                remediation: Some(
-                    "Split the document or request an explicit exception.".to_string(),
-                ),
-            });
-            continue;
-        }
         let parsed = markdown::parse_markdown(&text);
         documents.push(AnalyzedDocument {
             path: f.path.clone(),
