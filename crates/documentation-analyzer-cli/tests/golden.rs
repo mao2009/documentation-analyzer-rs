@@ -92,6 +92,7 @@ fn new_scaffold_passes_own_gate() {
     }"#;
     std::fs::write(dir.path().join("contract.json"), contract).expect("contract");
     let target = dir.path().join("docs/adr/0001-x.md");
+    // Explicit date: reproducible scaffold that passes its own gate.
     let st = std::process::Command::new(bin)
         .args([
             "new",
@@ -99,6 +100,8 @@ fn new_scaffold_passes_own_gate() {
             dir.path().to_str().unwrap(),
             "--contract",
             "contract.json",
+            "--date",
+            "2026-12-07",
             "adr",
             target.to_str().unwrap(),
         ])
@@ -121,5 +124,126 @@ fn new_scaffold_passes_own_gate() {
         out.status.success(),
         "scaffold must pass its own gate: {}",
         String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+/// Omitted --date leaves the key out: an honest DOC006, not a fabricated value.
+#[test]
+fn new_without_date_flags_missing_date() {
+    let bin = env!("CARGO_BIN_EXE_documentation-analyzer");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let contract = r#"{
+      "schemaVersion": 1,
+      "documentTypes": [{
+        "name": "adr",
+        "paths": ["docs/adr/*.md"],
+        "requiredMetadata": ["id", "status", "date"],
+        "requiredSections": ["Context"],
+        "uniqueIds": true,
+        "allowEmptySections": false
+      }]
+    }"#;
+    std::fs::write(dir.path().join("contract.json"), contract).expect("contract");
+    let target = dir.path().join("docs/adr/0001-x.md");
+    let st = std::process::Command::new(bin)
+        .args([
+            "new",
+            "--root",
+            dir.path().to_str().unwrap(),
+            "--contract",
+            "contract.json",
+            "adr",
+            target.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run new");
+    assert!(st.success(), "new must succeed without --date");
+    let out = std::process::Command::new(bin)
+        .args([
+            "check",
+            "--root",
+            dir.path().to_str().unwrap(),
+            "--contract",
+            "contract.json",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run check");
+    assert!(
+        !out.status.success(),
+        "missing date must fail the gate (no fabrication)"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("DOC006") && stdout.contains("date"),
+        "expected DOC006 for date, got: {stdout}"
+    );
+}
+
+/// Invalid --date is a usage error (exit 2), never a silent default.
+#[test]
+fn new_with_bad_date_is_usage_error() {
+    let bin = env!("CARGO_BIN_EXE_documentation-analyzer");
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("contract.json"), "{}").expect("contract");
+    let target = dir.path().join("docs/adr/0001-x.md");
+    let out = std::process::Command::new(bin)
+        .args([
+            "new",
+            "--root",
+            dir.path().to_str().unwrap(),
+            "--contract",
+            "contract.json",
+            "--date",
+            "tomorrow",
+            "adr",
+            target.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run new");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "bad date must exit 2, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `new` stubs for unknown required keys are YAML-valid quoted "-" markers
+/// (bare "-" would poison the whole front-matter mapping).
+#[test]
+fn new_stub_values_are_yaml_valid() {
+    let bin = env!("CARGO_BIN_EXE_documentation-analyzer");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let contract = r#"{
+      "schemaVersion": 1,
+      "documentTypes": [{
+        "name": "adr",
+        "paths": ["docs/adr/*.md"],
+        "requiredMetadata": ["id", "custom"],
+        "requiredSections": [],
+        "uniqueIds": true
+      }]
+    }"#;
+    std::fs::write(dir.path().join("contract.json"), contract).expect("contract");
+    let target = dir.path().join("docs/adr/0001-x.md");
+    let st = std::process::Command::new(bin)
+        .args([
+            "new",
+            "--root",
+            dir.path().to_str().unwrap(),
+            "--contract",
+            "contract.json",
+            "adr",
+            target.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run new");
+    assert!(st.success(), "new must succeed");
+    let text = std::fs::read_to_string(&target).expect("read scaffold");
+    assert!(
+        text.contains("custom: \"-\""),
+        "stub must be quoted YAML, got:\n{text}"
     );
 }

@@ -243,3 +243,20 @@ fn malformed_yaml_front_matter_does_not_crash() {
     // Must not panic; diagnostics (e.g. DOC006 for unparsed id) are acceptable.
     assert!(result.is_ok());
 }
+
+#[test]
+fn dash_template_marker_is_unfilled_metadata() {
+    let md = "---\nid: \"-\"\nstatus: proposed\n---\n\n# T\n\n## Context\n\nBody.\n\n## Decision\n\nDone.\n";
+    let (dir, contract) = setup(&[("docs/adr/0001-dash.md", md)]);
+    let result =
+        documentation_analyzer::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+    assert!(
+        result.diagnostics.iter().any(|d| d.id == "DOC006"
+            && d.actual
+                .as_deref()
+                .unwrap_or("")
+                .contains("template marker")),
+        "expected DOC006 template-marker, got: {:?}",
+        result.diagnostics
+    );
+}

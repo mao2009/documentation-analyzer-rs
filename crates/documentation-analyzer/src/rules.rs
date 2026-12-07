@@ -345,29 +345,30 @@ fn check_one(
         });
     }
     for key in &dt.required_metadata {
-        match doc.parsed.front_matter.get(key) {
-            None | Some(_)
-                if doc
-                    .parsed
-                    .front_matter
-                    .get(key)
-                    .is_none_or(|v| v.trim().is_empty()) =>
-            {
-                diagnostics.push(Diagnostic {
-                    id: "DOC006".to_string(),
-                    severity: Severity::Error,
-                    message: format!("missing required metadata '{key}' in {}", doc.rel),
-                    document_type: Some(dt.name.clone()),
-                    path: doc.rel.clone(),
-                    line: Some(1),
-                    column: None,
-                    contract_ref: Some(format!("documentTypes[{}].requiredMetadata", dt.name)),
-                    expected: Some(key.clone()),
-                    actual: Some("absent".to_string()),
-                    remediation: Some(format!("Add '{key}:' to the YAML front matter.")),
-                });
-            }
-            _ => {}
+        let unfilled = match doc.parsed.front_matter.get(key) {
+            // Absent or blank: unfilled. A lone "-" is the `new`-command
+            // template marker: explicitly unfilled, never real content.
+            None => Some("absent"),
+            Some(v) if v.trim().is_empty() => Some("blank"),
+            Some(v) if v.trim() == "-" => Some("template marker '-'"),
+            Some(_) => None,
+        };
+        if let Some(actual) = unfilled {
+            diagnostics.push(Diagnostic {
+                id: "DOC006".to_string(),
+                severity: Severity::Error,
+                message: format!("missing required metadata '{key}' in {}", doc.rel),
+                document_type: Some(dt.name.clone()),
+                path: doc.rel.clone(),
+                line: Some(1),
+                column: None,
+                contract_ref: Some(format!("documentTypes[{}].requiredMetadata", dt.name)),
+                expected: Some(key.clone()),
+                actual: Some(actual.to_string()),
+                remediation: Some(format!(
+                    "Add '{key}:' with the actual value to the YAML front matter."
+                )),
+            });
         }
     }
     if let Some(allowed) = &dt.allowed_statuses {

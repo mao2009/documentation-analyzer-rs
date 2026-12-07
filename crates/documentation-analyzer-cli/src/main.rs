@@ -385,7 +385,15 @@ fn is_valid_date(s: &str) -> bool {
 /// spaces are wrapped in double quotes with `\`, `"`, newlines, and
 /// carriage returns escaped.
 fn yaml_escape(value: &str) -> String {
+    // A bare `-` (or other bare indicators / keywords) would misparse as
+    // YAML syntax, so quote it: `new` stubs stay parseable and the engine
+    // flags the "-" template marker deterministically.
+    let bare_indicator = matches!(value, "-" | "~" | "null" | "true" | "false")
+        || value.starts_with(['-', '?', ':', '*', '&', '!', '|', '>', '%', '@', '`'])
+        || value.parse::<i64>().is_ok()
+        || value.parse::<f64>().is_ok();
     let needs_quotes = value.is_empty()
+        || bare_indicator
         || value.contains(':')
         || value.contains('#')
         || value.contains('"')
