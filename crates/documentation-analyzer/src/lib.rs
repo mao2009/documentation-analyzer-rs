@@ -204,7 +204,16 @@ pub fn analyze(
     };
 
     if !changes.is_empty() {
-        change::check_change_requirements(contract, &changes, &mut diagnostics);
+        // Content-aware entry point: enables whitespace-only evasion
+        // detection (fail-soft inside). `base` mirrors compute_changes'
+        // default so `git show` targets the same revision the diff used.
+        change::check_change_requirements_with_content(
+            root,
+            options.base.as_deref().unwrap_or("HEAD"),
+            contract,
+            &changes,
+            &mut diagnostics,
+        );
         overdoc::check_added_budget(contract, &changes, &mut diagnostics);
         if let Some(trusted) = &options.trusted_contract {
             evasion::check_against_trusted(root, trusted, contract, &changes, &mut diagnostics);

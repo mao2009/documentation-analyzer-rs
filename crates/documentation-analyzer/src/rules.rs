@@ -264,7 +264,25 @@ fn check_one(
         }
     }
 
-    // DOC006 / DOC007: required metadata + status values.
+    // DOC006 / DOC007: required metadata + status values. Duplicate
+    // front-matter keys make metadata ambiguous: the parsed value is
+    // unreliable, so duplicates are DOC007 errors (Lane C reports them
+    // textually since serde_yaml rejects the mapping).
+    for key in &doc.parsed.duplicate_keys {
+        diagnostics.push(Diagnostic {
+            id: "DOC007".to_string(),
+            severity: Severity::Error,
+            message: format!("duplicate metadata key '{key}' in {}", doc.rel),
+            document_type: Some(dt.name.clone()),
+            path: doc.rel.clone(),
+            line: Some(1),
+            column: None,
+            contract_ref: Some(format!("documentTypes[{}].requiredMetadata", dt.name)),
+            expected: Some("each metadata key exactly once".to_string()),
+            actual: Some(format!("duplicate '{key}'")),
+            remediation: Some("Merge the duplicate keys into one entry.".to_string()),
+        });
+    }
     for key in &dt.required_metadata {
         match doc.parsed.front_matter.get(key) {
             None | Some(_)
