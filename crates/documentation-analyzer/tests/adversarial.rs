@@ -56,11 +56,18 @@ fn symlink_escape_is_never_followed() {
     #[cfg(unix)]
     std::os::unix::fs::symlink("/etc/hostname", dir.path().join("docs/adr/evil.md")).unwrap();
     #[cfg(windows)]
-    std::os::windows::fs::symlink_file("C:\\Windows\\System32\\drivers\\etc\\hosts", dir.path().join("docs/adr/evil.md")).unwrap();
+    std::os::windows::fs::symlink_file(
+        "C:\\Windows\\System32\\drivers\\etc\\hosts",
+        dir.path().join("docs/adr/evil.md"),
+    )
+    .unwrap();
     let result =
-        documentation_analyzer::analyze(dir.path(), &contract, &AnalyzeOptions::default())
-            .unwrap();
-    assert!(is_pass(&result.diagnostics, false), "{:?}", result.diagnostics);
+        documentation_analyzer::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+    assert!(
+        is_pass(&result.diagnostics, false),
+        "{:?}",
+        result.diagnostics
+    );
     assert!(!result.documents.iter().any(|d| d.rel.contains("evil")));
 }
 
@@ -86,11 +93,13 @@ fn absolute_patterns_are_rejected() {
 
 #[test]
 fn oversized_document_is_doc401_not_crash() {
-    let big = format!("{}\n", "# Big\n\n## Context\n\n".to_string() + &"x".repeat(3 * 1024 * 1024));
+    let big = format!(
+        "{}\n",
+        "# Big\n\n## Context\n\n".to_string() + &"x".repeat(3 * 1024 * 1024)
+    );
     let (dir, contract) = setup(&[("docs/adr/0001-big.md", &big)]);
     let result =
-        documentation_analyzer::analyze(dir.path(), &contract, &AnalyzeOptions::default())
-            .unwrap();
+        documentation_analyzer::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
     assert!(result.diagnostics.iter().any(|d| d.id == "DOC401"));
     assert!(!is_pass(&result.diagnostics, false));
 }
@@ -100,8 +109,7 @@ fn required_section_only_in_code_block_still_fails() {
     let md = "---\nid: 0001\nstatus: proposed\ndate: 2026-12-07\n---\n\n# T\n\n## Context\n\nReal.\n\n```md\n## Decision\n\nFake inside code.\n```\n";
     let (dir, contract) = setup(&[("docs/adr/0001-code-evasion.md", md)]);
     let result =
-        documentation_analyzer::analyze(dir.path(), &contract, &AnalyzeOptions::default())
-            .unwrap();
+        documentation_analyzer::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
     assert!(
         result.diagnostics.iter().any(|d| d.id == "DOC002"),
         "{:?}",
@@ -114,8 +122,7 @@ fn placeholder_in_fenced_code_is_not_flagged_but_body_is() {
     let md = "---\nid: 0001\nstatus: proposed\ndate: 2026-12-07\n---\n\n# T\n\n## Context\n\n```\nTODO in code is fine\n```\n\nReal text.\n\n## Decision\n\nDone.\n";
     let (dir, contract) = setup(&[("docs/adr/0001-code-todo.md", md)]);
     let result =
-        documentation_analyzer::analyze(dir.path(), &contract, &AnalyzeOptions::default())
-            .unwrap();
+        documentation_analyzer::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
     assert!(
         !result.diagnostics.iter().any(|d| d.id == "DOC011"),
         "{:?}",
@@ -135,8 +142,7 @@ fn japanese_alias_headings_satisfy_required_sections() {
     let md = "---\nid: 0001\nstatus: proposed\ndate: 2026-12-07\n---\n\n# タイトル\n\n## 背景\n\n日本語の本文。\n\n## 決定事項\n\n決定内容。\n";
     let (dir, contract) = setup(&[("docs/adr/0001-jp.md", md)]);
     let result =
-        documentation_analyzer::analyze(dir.path(), &contract, &AnalyzeOptions::default())
-            .unwrap();
+        documentation_analyzer::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
     assert!(
         !result.diagnostics.iter().any(|d| d.id == "DOC002"),
         "{:?}",
@@ -149,9 +155,12 @@ fn bom_and_crlf_document_passes() {
     let md = "\u{feff}---\r\nid: 0001\r\nstatus: proposed\r\ndate: 2026-12-07\r\n---\r\n\r\n# T\r\n\r\n## Context\r\n\r\nBody.\r\n\r\n## Decision\r\n\r\nDone.\r\n";
     let (dir, contract) = setup(&[("docs/adr/0001-crlf.md", md)]);
     let result =
-        documentation_analyzer::analyze(dir.path(), &contract, &AnalyzeOptions::default())
-            .unwrap();
-    assert!(is_pass(&result.diagnostics, false), "{:?}", result.diagnostics);
+        documentation_analyzer::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+    assert!(
+        is_pass(&result.diagnostics, false),
+        "{:?}",
+        result.diagnostics
+    );
 }
 
 #[test]
@@ -171,8 +180,7 @@ fn git_flag_injection_base_is_fail_closed() {
 fn malformed_yaml_front_matter_does_not_crash() {
     let md = "---\nid: [unclosed\n\tbad: tab\n---\n\n# T\n\n## Context\n\nBody.\n\n## Decision\n\nDone.\n";
     let (dir, contract) = setup(&[("docs/adr/0001-badyaml.md", md)]);
-    let result =
-        documentation_analyzer::analyze(dir.path(), &contract, &AnalyzeOptions::default());
+    let result = documentation_analyzer::analyze(dir.path(), &contract, &AnalyzeOptions::default());
     // Must not panic; diagnostics (e.g. DOC006 for unparsed id) are acceptable.
     assert!(result.is_ok());
 }
