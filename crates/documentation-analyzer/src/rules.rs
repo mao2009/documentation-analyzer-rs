@@ -395,17 +395,11 @@ fn check_one(
     // (parser-level exclusion); inline code spans are wrapped in \0
     // sentinels by the parser and removed here before scanning.
     let placeholders: Vec<String> = match &dt.banned_placeholders {
-        // Explicit empty list disables the check; missing/null means defaults.
+        // Explicit empty list disables the check; missing/null means the
+        // canonical defaults (single source: contract crate, also used by
+        // the trusted-contract DOC202 comparison so both sides agree).
         Some(list) => list.clone(),
-        None => vec![
-            "TODO".to_string(),
-            "TBD".to_string(),
-            "FIXME".to_string(),
-            "XXX".to_string(),
-            "未記入".to_string(),
-            "後で記載".to_string(),
-            "後で書く".to_string(),
-        ],
+        None => documentation_contract::default_banned_placeholders(),
     };
     let scan_targets: Vec<(u32, String)> = doc
         .parsed

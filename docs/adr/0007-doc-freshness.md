@@ -85,9 +85,11 @@ False-positive guards, all normative:
   the escape hatch (deferred item below).
 
 Trusted-contract interplay: enabling either check can only add diagnostics,
-so it is never a relaxation. Disabling a previously enabled check, narrowing
-`entryPoints`, or newly exempting content is a relaxation and must surface as
-DOC202 (Lane C adds the field coverage).
+so it is never a relaxation. Disabling a previously enabled check, adding
+entry points (more roots, fewer orphans), or newly exempting content is a
+relaxation and must surface as DOC202. Removing entry points tightens the
+check and stays silent; swaps (add + remove) flag. (Lane C adds the field
+coverage.)
 
 ## Alternatives
 
@@ -107,7 +109,7 @@ DOC202 (Lane C adds the field coverage).
 ## Consequences
 
 - Lane C implements the `freshness` loader fields with the defaults above
-  and DOC202 coverage for disabling/narrowing. Lane D implements image-node
+  and DOC202 coverage for disabling/expanding entry points. Lane D implements image-node
   collection, the reachability pass, DOC009 image wording, and DOC303.
 - The README diagnostics table gains DOC303 only when Lane D ships the
   engine code; this ADR only reserves the ID (verified unused: no DOC303
