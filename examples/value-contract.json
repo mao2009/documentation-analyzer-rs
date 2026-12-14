@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "documentTypes": [
+    {
+      "name": "api",
+      "paths": ["docs/api/*.md"],
+      "filenamePattern": "^[a-z0-9-]+\\.md$",
+      "requiredMetadata": ["id", "status", "date"],
+      "requiredSections": ["Overview", "Endpoints", "Errors"],
+      "allowedStatuses": ["proposed", "accepted", "deprecated", "superseded"],
+      "uniqueIds": true,
+      "allowEmptySections": false,
+      "bannedPlaceholders": ["TODO", "TBD", "FIXME", "XXX"]
+    }
+  ],
+  "changeRequirements": [
+    {
+      "id": "api-change",
+      "when": { "paths": ["src/api/**"] },
+      "require": { "documentType": "api", "change": "added-or-modified" }
+    }
+  ]
+}
