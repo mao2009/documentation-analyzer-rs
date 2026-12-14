@@ -3,19 +3,46 @@
   "documentTypes": [
     {
       "name": "adr",
-      "paths": ["docs/adr/*.md"],
-      "exclude": ["tests/fixtures/**"],
+      "paths": [
+        "docs/adr/*.md"
+      ],
+      "exclude": [
+        "tests/fixtures/**"
+      ],
       "filenamePattern": "^[0-9]{4}-[a-z0-9-]+\\.md$",
-      "requiredMetadata": ["id", "status", "date"],
-      "requiredSections": ["Context", "Decision", "Alternatives", "Consequences"],
-      "allowedStatuses": ["proposed", "accepted", "rejected", "deprecated", "superseded"],
+      "requiredMetadata": [
+        "id",
+        "status",
+        "date"
+      ],
+      "requiredSections": [
+        "Context",
+        "Decision",
+        "Alternatives",
+        "Consequences"
+      ],
+      "allowedStatuses": [
+        "proposed",
+        "accepted",
+        "rejected",
+        "deprecated",
+        "superseded"
+      ],
       "uniqueIds": true,
       "allowEmptySections": false,
-      "bannedPlaceholders": ["TODO", "TBD", "FIXME", "XXX"]
+      "bannedPlaceholders": [
+        "TODO",
+        "TBD",
+        "FIXME",
+        "XXX"
+      ]
     },
     {
       "name": "readme",
-      "paths": ["README.md", "README.ja.md"],
+      "paths": [
+        "README.md",
+        "README.ja.md"
+      ],
       "requiredMetadata": [],
       "requiredSections": [],
       "uniqueIds": false,
@@ -24,7 +51,20 @@
     },
     {
       "name": "agent-config",
-      "paths": ["AGENTS.md"],
+      "paths": [
+        "AGENTS.md"
+      ],
+      "requiredMetadata": [],
+      "requiredSections": [],
+      "uniqueIds": false,
+      "allowEmptySections": true,
+      "bannedPlaceholders": []
+    },
+    {
+      "name": "research",
+      "paths": [
+        "docs/research/*.md"
+      ],
       "requiredMetadata": [],
       "requiredSections": [],
       "uniqueIds": false,
@@ -36,7 +76,9 @@
     {
       "id": "architecture-change",
       "when": {
-        "paths": ["crates/*/src/**"]
+        "paths": [
+          "crates/*/src/**"
+        ]
       },
       "require": {
         "documentType": "adr",
@@ -57,6 +99,11 @@
     "maxBytesPerDocument": 2097152,
     "maxSectionsPerDocument": 40,
     "maxAddedDocuments": 10,
-    "allowedDocumentTypes": ["adr", "readme", "agent-config"]
+    "allowedDocumentTypes": [
+      "adr",
+      "readme",
+      "agent-config",
+      "research"
+    ]
   }
 }
