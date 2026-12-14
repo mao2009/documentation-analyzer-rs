@@ -92,6 +92,29 @@ fn default_true() -> bool {
     true
 }
 
+/// Built-in default banned placeholder tokens, used when a documentType
+/// omits `bannedPlaceholders` (`None` = missing/null). `Some([])`
+/// explicitly disables the check and is NOT equal to these defaults.
+///
+/// The single canonical spelling lives here so check-time enforcement
+/// and trusted-contract comparison expand `None` identically. Matching
+/// stays engine-defined (ASCII-alpha tokens match case-insensitively on
+/// word boundaries; anything else matches exactly).
+///
+/// Lane C owns this list for evasion comparison; check-time enforcement
+/// adopts the same function in a supervisor-wired follow-up.
+pub fn default_banned_placeholders() -> Vec<String> {
+    vec![
+        "TODO".to_string(),
+        "TBD".to_string(),
+        "FIXME".to_string(),
+        "XXX".to_string(),
+        "未記入".to_string(),
+        "後で記載".to_string(),
+        "後で書く".to_string(),
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChangeRequirement {
@@ -892,5 +915,31 @@ mod tests {
             err.contains("duplicate protected.paths"),
             "unexpected: {err}"
         );
+    }
+
+    #[test]
+    fn canonical_banned_placeholder_defaults_match_engine() {
+        // Must stay identical to the check-time default list in
+        // `documentation-analyzer::rules` (None = defaults enforced).
+        assert_eq!(
+            default_banned_placeholders(),
+            vec![
+                "TODO".to_string(),
+                "TBD".to_string(),
+                "FIXME".to_string(),
+                "XXX".to_string(),
+                "未記入".to_string(),
+                "後で記載".to_string(),
+                "後で書く".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_banned_placeholders_deserializes_to_none() {
+        let dt: DocumentType =
+            serde_json::from_value(serde_json::json!({"name": "g", "paths": ["docs/*.md"]}))
+                .unwrap();
+        assert!(dt.banned_placeholders.is_none());
     }
 }

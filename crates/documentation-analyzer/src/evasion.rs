@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use documentation_contract::Contract;
+use documentation_contract::{default_banned_placeholders, Contract};
 
 use crate::git::FileChange;
 use crate::{Diagnostic, Severity};
@@ -127,20 +127,37 @@ pub fn check_against_trusted(
                         ));
                     }
                 }
-                // bannedPlaceholders: shrinkage (fewer tokens) weakens the
-                // check; explicit disable (`Some([])`) from a non-empty
-                // policy is the weakest change of all. Trusted-unset means
-                // defaults are enforced, so None -> Some([]) also weakens.
-                match (&tdt.banned_placeholders, &cdt.banned_placeholders) {
-                    (None, Some(c)) if c.is_empty() => diagnostics.push(mk_relax(
-                        "DOC202",
-                        &tdt.name,
-                        "bannedPlaceholders was explicitly disabled".to_string(),
-                    )),
-                    (None, _) => {}
-                    (Some(t), Some(c)) => {
-                        for ph in t {
-                            if !c.contains(ph) {
+                // bannedPlaceholders: effective-set comparison. `None`
+                // (missing/null) enforces the built-in defaults, so both
+                // sides expand `None` via the canonical
+                // `default_banned_placeholders` before comparing. Any token
+                // present in the trusted effective set but absent from the
+                // candidate effective set weakens the check (-> DOC202);
+                // additions only tighten and stay silent. Explicit disable
+                // (`Some([])` effective-empty from a non-empty trusted
+                // effective set) is the weakest change of all and keeps its
+                // historic single diagnostic. Equal effective sets --
+                // including reordered or explicit-full-default lists -- stay
+                // silent. Comparison folds ASCII case: the engine matches
+                // ASCII-alpha placeholders case-insensitively on word
+                // boundaries (`contains_placeholder` in rules.rs), while
+                // non-ASCII tokens match exactly, for which folding is a
+                // no-op on the comparison keys only (messages keep the
+                // trusted spelling).
+                {
+                    let t_eff = effective_banned_placeholders(&tdt.banned_placeholders);
+                    let c_eff = effective_banned_placeholders(&cdt.banned_placeholders);
+                    if c_eff.is_empty() && !t_eff.is_empty() {
+                        diagnostics.push(mk_relax(
+                            "DOC202",
+                            &tdt.name,
+                            "bannedPlaceholders was explicitly disabled".to_string(),
+                        ));
+                    } else {
+                        let c_keys: Vec<String> =
+                            c_eff.iter().map(|s| s.to_ascii_lowercase()).collect();
+                        for ph in &t_eff {
+                            if !c_keys.contains(&ph.to_ascii_lowercase()) {
                                 diagnostics.push(mk_relax(
                                     "DOC202",
                                     &tdt.name,
@@ -149,12 +166,6 @@ pub fn check_against_trusted(
                             }
                         }
                     }
-                    (Some(t), None) if !t.is_empty() => diagnostics.push(mk_relax(
-                        "DOC202",
-                        &tdt.name,
-                        "bannedPlaceholders was reset to defaults".to_string(),
-                    )),
-                    (Some(_), None) => {}
                 }
                 // allowedSections: additions widen what may appear; removals
                 // narrow (allowed). Removing the allowlist entirely
@@ -234,16 +245,31 @@ pub fn check_against_trusted(
                         "historical was enabled".to_string(),
                     ));
                 }
-                // paths: removed patterns narrow the match set, letting
-                // previously classified files fall out of this type (onto
-                // DOC010 or a weaker first-match type). Added patterns only
-                // widen coverage and stay silent.
+                // paths: classification is first-match-wins, so ANY pattern
+                // change on a surviving type can re-route files. Removals
+                // narrow the match set, letting previously classified files
+                // fall out of this type (onto DOC010 or a weaker
+                // first-match type). Additions can steal files from a
+                // stricter LATER type (an earlier type matching more wins
+                // first), so additions flag too. This is deliberately
+                // conservative (exact-string comparison, no glob-inclusion
+                // solver): an addition that only matches already-unverified
+                // files still flags and needs Owner approval.
                 for p in &tdt.paths {
                     if !cdt.paths.contains(p) {
                         diagnostics.push(mk_relax(
                             "DOC202",
                             &tdt.name,
                             format!("paths pattern '{p}' was removed from documentType"),
+                        ));
+                    }
+                }
+                for p in &cdt.paths {
+                    if !tdt.paths.contains(p) {
+                        diagnostics.push(mk_relax(
+                            "DOC202",
+                            &tdt.name,
+                            format!("paths pattern '{p}' was added to documentType"),
                         ));
                     }
                 }
@@ -271,6 +297,11 @@ pub fn check_against_trusted(
                     }
                 }
                 // exclude: added exclusions shrink the verified set (DOC203).
+                // Removing an exclusion widens the classified set (more
+                // files verified) and stays silent as a tightening. Added
+                // exclusions flag conservatively even when they only remove
+                // already-unclassified files (harmless yet still flagged;
+                // Owner approval clears it).
                 for e in &cdt.exclude {
                     if !tdt.exclude.contains(e) {
                         diagnostics.push(Diagnostic {
@@ -432,9 +463,18 @@ pub fn check_against_trusted(
             }
         }
     }
-    // DOC202: freshness (ADR 0007). Enabling either check or widening
-    // entryPoints only adds diagnostics (tightening, silent). Disabling a
-    // previously enabled check or narrowing entryPoints weakens and flags.
+    // DOC202: freshness (ADR 0007). Enabling either check only adds
+    // diagnostics (tightening, silent); disabling a previously enabled
+    // check weakens and flags. Entry points are reachability roots: ADDING
+    // an entry point can only grow the reachable set (fewer DOC303
+    // orphans), so addition is the relaxation (-> DOC202). Removing one
+    // can only shrink the reachable set (more orphans reported) and stays
+    // silent as a tightening. Same-set reorders compare equal and stay
+    // silent; a swap (add + remove) flags via its added member.
+    // NOTE: ADR 0007 words this as "narrowing entryPoints" flagging; the
+    // implemented direction above is the correct reachability semantics
+    // (more roots = fewer orphans = weaker). ADR wording alignment is a
+    // supervisor follow-up, not a code change here.
     {
         let t = effective_freshness(trusted);
         let c = effective_freshness(candidate);
@@ -453,12 +493,12 @@ pub fn check_against_trusted(
             ));
         }
         if t.orphan_enabled && c.orphan_enabled {
-            for ep in &t.entry_points {
-                if !c.entry_points.contains(ep) {
+            for ep in &c.entry_points {
+                if !t.entry_points.contains(ep) {
                     diagnostics.push(mk_relax(
                         "DOC202",
                         "freshness",
-                        format!("freshness.orphanDocuments entryPoint '{ep}' was removed"),
+                        format!("freshness.orphanDocuments entryPoint '{ep}' was added"),
                     ));
                 }
             }
@@ -575,6 +615,16 @@ pub fn check_against_trusted(
                 ),
             });
         }
+    }
+}
+
+/// Effective banned-placeholder set: `None` (missing/null) enforces the
+/// canonical built-in defaults; any explicit list (including `Some([])`
+/// = disabled) is used as-is.
+fn effective_banned_placeholders(opt: &Option<Vec<String>>) -> Vec<String> {
+    match opt {
+        None => default_banned_placeholders(),
+        Some(list) => list.clone(),
     }
 }
 
@@ -1072,7 +1122,11 @@ mod tests {
     }
 
     #[test]
-    fn widened_paths_pattern_is_silent() {
+    fn added_paths_pattern_is_doc202() {
+        // First-match-wins: an addition to any surviving type can steal
+        // files from a stricter later type, so additions flag (see the
+        // classification simulation in
+        // `added_paths_pattern_steals_from_later_type`).
         let (t, c) = contracts(
             adr_type("adr", |dt| {
                 dt["paths"] = json!(["docs/*.md"]);
@@ -1084,8 +1138,98 @@ mod tests {
         let mut diags = Vec::new();
         check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
         assert!(
+            doc202s(&diags).iter().any(|d| d
+                .actual
+                .as_deref()
+                .unwrap_or("")
+                .contains("extra/*.md")),
+            "added paths pattern must flag, got: {diags:?}"
+        );
+    }
+
+    /// First-match-wins simulation (mirrors `discovery::classify`: first
+    /// type whose `paths` match and whose `exclude` does not match wins).
+    /// Proves the C-2 hazard: a pattern added to an EARLIER type steals a
+    /// file the trusted contract classified under a stricter LATER type.
+    #[test]
+    fn added_paths_pattern_steals_from_later_type() {
+        fn classify(names_paths: &[(&str, &[&str])], rel: &str) -> Option<String> {
+            for (name, paths) in names_paths {
+                let hit = paths.iter().any(|p| {
+                    glob::Pattern::new(p).is_ok_and(|pat| {
+                        pat.matches_with(
+                            rel,
+                            glob::MatchOptions {
+                                case_sensitive: true,
+                                require_literal_separator: true,
+                                require_literal_leading_dot: false,
+                            },
+                        )
+                    })
+                });
+                if hit {
+                    return Some((*name).to_string());
+                }
+            }
+            None
+        }
+        let trusted: Vec<(&str, &[&str])> =
+            vec![("loose", &["docs/loose/*.md"]), ("strict", &["docs/*.md"])];
+        let candidate: Vec<(&str, &[&str])> = vec![
+            ("loose", &["docs/loose/*.md", "docs/*.md"]),
+            ("strict", &["docs/*.md"]),
+        ];
+        assert_eq!(
+            classify(&trusted, "docs/important.md").as_deref(),
+            Some("strict")
+        );
+        assert_eq!(
+            classify(&candidate, "docs/important.md").as_deref(),
+            Some("loose"),
+            "added earlier-type pattern must steal the file in simulation"
+        );
+        // And the evasion check flags that exact addition as DOC202.
+        let mk = |loose_paths: serde_json::Value| {
+            serde_json::from_value::<Contract>(json!({
+                "schemaVersion": 1,
+                "documentTypes": [
+                    {"name": "loose", "paths": loose_paths},
+                    {"name": "strict", "paths": ["docs/*.md"]}
+                ],
+                "changeRequirements": [],
+                "protected": {"paths": []}
+            }))
+            .unwrap()
+        };
+        let (t, c) = (
+            mk(json!(["docs/loose/*.md"])),
+            mk(json!(["docs/loose/*.md", "docs/*.md"])),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags)
+                .iter()
+                .any(|d| d.actual.as_deref().unwrap_or("").contains("docs/*.md")),
+            "stealing paths addition must be DOC202, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn removed_exclude_is_silent_tightening() {
+        // Removing an exclusion widens the classified (verified) set: more
+        // files checked, so it stays silent.
+        let (t, c) = contracts(
+            adr_type("adr", |dt| {
+                dt["exclude"] = json!(["docs/adr/draft-*.md"]);
+            }),
+            adr_type("adr", |_| {}),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
             diags.is_empty(),
-            "widening coverage is a tightening, must stay silent, got: {diags:?}"
+            "exclude removal is a tightening, must stay silent, got: {diags:?}"
         );
     }
 
@@ -1489,8 +1633,11 @@ mod tests {
     }
 
     #[test]
-    fn entry_point_narrowing_is_doc202_widening_is_silent() {
-        let narrow = |from: serde_json::Value, to: serde_json::Value| {
+    fn entry_point_addition_is_doc202_removal_is_silent() {
+        // Entry points are reachability roots: ADDING one grows the
+        // reachable set (fewer DOC303 orphans) and is the relaxation.
+        // Removing one shrinks it (more orphans reported) and tightens.
+        let diff = |from: serde_json::Value, to: serde_json::Value| {
             let (t, c) = (
                 full_contract(|_| {}, json!([]), from),
                 full_contract(|_| {}, json!([]), to),
@@ -1499,23 +1646,58 @@ mod tests {
             check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
             diags
         };
-        let diags = narrow(
-            json!({"orphanDocuments": { "enabled": true, "entryPoints": ["README.md", "AGENTS.md"] }}),
+        // 1. Addition flags.
+        let diags = diff(
             json!({"orphanDocuments": { "enabled": true, "entryPoints": ["README.md"] }}),
+            json!({"orphanDocuments": { "enabled": true, "entryPoints": ["README.md", "AGENTS.md"] }}),
         );
         assert!(
             doc202s(&diags)
                 .iter()
                 .any(|d| d.actual.as_deref().unwrap_or("").contains("AGENTS.md")),
-            "narrowed entryPoints must flag, got: {diags:?}"
+            "added entryPoint must flag, got: {diags:?}"
         );
-        let diags = narrow(
-            json!({"orphanDocuments": { "enabled": true, "entryPoints": ["README.md"] }}),
+        // 2. Removal stays silent.
+        let diags = diff(
             json!({"orphanDocuments": { "enabled": true, "entryPoints": ["README.md", "AGENTS.md"] }}),
+            json!({"orphanDocuments": { "enabled": true, "entryPoints": ["README.md"] }}),
         );
         assert!(
             diags.is_empty(),
-            "widened entryPoints only tightens, must stay silent, got: {diags:?}"
+            "removed entryPoint only tightens, must stay silent, got: {diags:?}"
+        );
+        // 3. Same-set reorder stays silent.
+        let diags = diff(
+            json!({"orphanDocuments": { "enabled": true, "entryPoints": ["README.md", "AGENTS.md"] }}),
+            json!({"orphanDocuments": { "enabled": true, "entryPoints": ["AGENTS.md", "README.md"] }}),
+        );
+        assert!(
+            diags.is_empty(),
+            "reordered entryPoints compare equal, must stay silent, got: {diags:?}"
+        );
+        // 4. Swap (add + remove) flags via its added member.
+        let diags = diff(
+            json!({"orphanDocuments": { "enabled": true, "entryPoints": ["README.md"] }}),
+            json!({"orphanDocuments": { "enabled": true, "entryPoints": ["AGENTS.md"] }}),
+        );
+        assert!(
+            doc202s(&diags)
+                .iter()
+                .any(|d| d.actual.as_deref().unwrap_or("").contains("AGENTS.md")),
+            "swapped entryPoints must flag the addition, got: {diags:?}"
+        );
+        // 5. Disabling the orphan check flags.
+        let diags = diff(
+            json!({"orphanDocuments": { "enabled": true, "entryPoints": ["README.md"] }}),
+            json!({"orphanDocuments": { "enabled": false, "entryPoints": ["README.md"] }}),
+        );
+        assert!(
+            doc202s(&diags).iter().any(|d| d
+                .actual
+                .as_deref()
+                .unwrap_or("")
+                .contains("orphanDocuments was disabled")),
+            "orphan disable must flag, got: {diags:?}"
         );
     }
 
@@ -1536,6 +1718,108 @@ mod tests {
                 .unwrap_or("")
                 .contains("explicitly disabled")),
             "None -> disabled must flag, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn defaults_subset_placeholders_is_doc202() {
+        // Trusted `None` enforces the canonical defaults: a candidate
+        // explicit subset silently dropping tokens is the C-1 hole.
+        let (t, c) = contracts(
+            adr_type("adr", |_| {}),
+            adr_type("adr", |dt| {
+                dt["bannedPlaceholders"] = json!(["TODO"]);
+            }),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags)
+                .iter()
+                .any(|d| d.actual.as_deref().unwrap_or("").contains("FIXME")),
+            "subset of defaults must flag removed tokens, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn effective_placeholder_sets_compare_by_value_not_spelling() {
+        // Equal effective sets stay silent: reordered, explicit full
+        // defaults, and ASCII-case variants of the defaults.
+        let full =
+            serde_json::to_value(documentation_contract::default_banned_placeholders()).unwrap();
+        let mut reordered = documentation_contract::default_banned_placeholders();
+        reordered.reverse();
+        let reordered = serde_json::to_value(&reordered).unwrap();
+        let mut lowered = documentation_contract::default_banned_placeholders();
+        for s in &mut lowered {
+            *s = s.to_ascii_lowercase();
+        }
+        let lowered = serde_json::to_value(&lowered).unwrap();
+        for (label, candidate_list) in [
+            ("reordered", reordered),
+            ("explicit-full", full),
+            ("ascii-lower", lowered),
+        ] {
+            let (t, c) = contracts(
+                adr_type("adr", |_| {}),
+                adr_type("adr", |dt| {
+                    dt["bannedPlaceholders"] = candidate_list.clone();
+                }),
+            );
+            let mut diags = Vec::new();
+            check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+            assert!(
+                diags.is_empty(),
+                "{label} defaults must compare equal to None, got: {diags:?}"
+            );
+        }
+        // Additions tighten and stay silent.
+        let (t, c) = contracts(
+            adr_type("adr", |_| {}),
+            adr_type("adr", |dt| {
+                let mut plus = documentation_contract::default_banned_placeholders();
+                plus.push("WIP".to_string());
+                dt["bannedPlaceholders"] = serde_json::to_value(&plus).unwrap();
+            }),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            diags.is_empty(),
+            "superset of defaults is a tightening, must stay silent, got: {diags:?}"
+        );
+        // Explicit subset restored to defaults (Some(subset) -> None)
+        // tightens and stays silent: no "reset to defaults" flag.
+        let (t, c) = contracts(
+            adr_type("adr", |dt| {
+                dt["bannedPlaceholders"] = json!(["TODO"]);
+            }),
+            adr_type("adr", |_| {}),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            diags.is_empty(),
+            "subset -> defaults widens enforcement, must stay silent, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_empty_placeholders_always_flags_when_trusted_nonempty() {
+        // Some(list) -> Some([]) drops every token: DOC202.
+        let (t, c) = contracts(
+            adr_type("adr", |dt| {
+                dt["bannedPlaceholders"] = json!(["TODO", "FIXME"]);
+            }),
+            adr_type("adr", |dt| {
+                dt["bannedPlaceholders"] = json!([]);
+            }),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            !doc202s(&diags).is_empty(),
+            "explicit disable from a non-empty policy must flag, got: {diags:?}"
         );
     }
 }
