@@ -379,7 +379,26 @@ fn is_valid_date(s: &str) -> bool {
             return false;
         }
     }
-    true
+    // Shape is not enough (`2026-13-99` would pass): range-check the
+    // calendar date, including leap-year February.
+    let num = |lo: usize, hi: usize| -> u32 {
+        b[lo..hi]
+            .iter()
+            .fold(0u32, |acc, c| acc * 10 + u32::from(c - b'0'))
+    };
+    let (year, month, day) = (num(0, 4), num(5, 7), num(8, 10));
+    if month == 0 || month > 12 || day == 0 {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    day <= max_day
 }
 
 /// Quote a front-matter scalar when it would otherwise parse ambiguously:
@@ -572,7 +591,12 @@ fn cmd_graph(args: GraphArgs) -> Result<()> {
             {
                 continue;
             }
-            if !args.root.join(&normalized).is_file() {
+            // Mirror trace.rs: never follow symlinks when deciding
+            // whether an edge target exists (is_file would follow them).
+            let follows_symlink = std::fs::symlink_metadata(args.root.join(&normalized))
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true);
+            if follows_symlink || !args.root.join(&normalized).is_file() {
                 continue;
             }
             edge_set.insert((doc.rel.clone(), normalized));

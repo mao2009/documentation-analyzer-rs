@@ -247,3 +247,56 @@ fn new_stub_values_are_yaml_valid() {
         "stub must be quoted YAML, got:\n{text}"
     );
 }
+
+/// Impossible calendar dates are usage errors even though the shape matches.
+#[test]
+fn new_with_impossible_date_is_usage_error() {
+    let bin = env!("CARGO_BIN_EXE_documentation-analyzer");
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("contract.json"), "{}").expect("contract");
+    let target = dir.path().join("docs/adr/0001-x.md");
+    for bad in ["2026-13-01", "2026-02-30", "2023-02-29"] {
+        let out = std::process::Command::new(bin)
+            .args([
+                "new",
+                "--root",
+                dir.path().to_str().unwrap(),
+                "--contract",
+                "contract.json",
+                "--date",
+                bad,
+                "adr",
+                target.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run new");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "date {bad} must exit 2, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!target.exists(), "no file may be created for {bad}");
+    }
+    // Leap-year February 29 is valid (with a contract that knows adr).
+    std::fs::write(
+        dir.path().join("contract.json"),
+        r#"{"schemaVersion":1,"documentTypes":[{"name":"adr","paths":["docs/adr/*.md"]}]}"#,
+    )
+    .expect("contract");
+    let out = std::process::Command::new(bin)
+        .args([
+            "new",
+            "--root",
+            dir.path().to_str().unwrap(),
+            "--contract",
+            "contract.json",
+            "--date",
+            "2024-02-29",
+            "adr",
+            target.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run new");
+    assert!(out.status.success(), "leap date must be accepted");
+}
