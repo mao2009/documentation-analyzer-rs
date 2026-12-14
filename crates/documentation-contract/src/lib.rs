@@ -37,6 +37,14 @@ pub struct Contract {
     pub exceptions: Vec<ExceptionEntry>,
     #[serde(rename = "overDocumentation", default)]
     pub over_documentation: Option<OverDocumentationConfig>,
+    /// Value-level consistency assertions (ADR 0006). Absent or empty
+    /// means the feature is off; check-time evaluation is Lane D.
+    #[serde(rename = "valueAssertions", default)]
+    pub value_assertions: Vec<ValueAssertion>,
+    /// Freshness policy (ADR 0007). Absent means everything is off; each
+    /// sub-check is independently opt-in with default off.
+    #[serde(rename = "freshness", default)]
+    pub freshness: Option<FreshnessConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +81,11 @@ pub struct DocumentType {
     pub banned_placeholders: Option<Vec<String>>,
     #[serde(rename = "idPattern", default)]
     pub id_pattern: Option<String>,
+    /// Archive separation (ADR 0006). Documents of a `historical: true`
+    /// type keep every structure check but are exempt from
+    /// `valueAssertions` (and the ADR 0007 orphan check).
+    #[serde(default)]
+    pub historical: bool,
 }
 
 fn default_true() -> bool {
@@ -131,6 +144,84 @@ pub struct OverDocumentationConfig {
     pub max_added_documents: Option<usize>,
     #[serde(rename = "allowedDocumentTypes", default)]
     pub allowed_document_types: Option<Vec<String>>,
+}
+
+/// A value-level consistency assertion (ADR 0006): a scalar owned by a
+/// structured in-repo source file must equal the regex-captured claim in
+/// prose. Loader + validation only; comparison semantics are Lane D.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValueAssertion {
+    pub id: String,
+    pub source: ValueSource,
+    pub claim: ValueClaim,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValueSource {
+    pub file: String,
+    pub pointer: String,
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValueClaim {
+    #[serde(rename = "documentType")]
+    pub document_type: String,
+    pub pattern: String,
+    #[serde(rename = "match", default = "default_claim_match")]
+    pub match_: String,
+}
+
+fn default_claim_match() -> String {
+    "every".to_string()
+}
+
+/// Freshness policy (ADR 0007): image existence + orphan-document
+/// reachability. "Freshness" means reachability and existence, not age.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FreshnessConfig {
+    #[serde(rename = "checkImages", default)]
+    pub check_images: bool,
+    #[serde(rename = "orphanDocuments", default)]
+    pub orphan_documents: OrphanDocumentsConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrphanDocumentsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(rename = "entryPoints", default = "default_entry_points")]
+    pub entry_points: Vec<String>,
+}
+
+impl Default for OrphanDocumentsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            entry_points: default_entry_points(),
+        }
+    }
+}
+
+fn default_entry_points() -> Vec<String> {
+    vec!["README.md".to_string()]
+}
+
+/// Infer a source format from the file extension. Returns `None` for
+/// unknown (or missing) extensions so the caller can fail closed.
+fn infer_source_format(file: &str) -> Option<&'static str> {
+    let ext = Path::new(file).extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "json" => Some("json"),
+        "yaml" | "yml" => Some("yaml"),
+        _ => None,
+    }
 }
 
 /// Reject globs that could escape the repository root.
@@ -357,6 +448,121 @@ pub fn validate_contract(contract: &Contract) -> Result<(), ContractError> {
             }
         }
     }
+    {
+        let mut seen = std::collections::HashSet::new();
+        for a in &contract.value_assertions {
+            if !seen.insert(a.id.as_str()) {
+                return Err(ContractError::Invalid(format!(
+                    "duplicate valueAssertion id '{}'",
+                    a.id
+                )));
+            }
+        }
+    }
+    for a in &contract.value_assertions {
+        if a.id.trim().is_empty() {
+            return Err(ContractError::Invalid(
+                "valueAssertions[].id must not be empty".to_string(),
+            ));
+        }
+        if a.source.file.trim().is_empty() {
+            return Err(ContractError::Invalid(format!(
+                "valueAssertion '{}' source.file must not be empty",
+                a.id
+            )));
+        }
+        reject_unsafe_pattern(
+            &format!("valueAssertion '{}' source.file", a.id),
+            &a.source.file,
+        )?;
+        if a.source
+            .file
+            .chars()
+            .any(|ch| matches!(ch, '*' | '?' | '[' | '{'))
+        {
+            return Err(ContractError::Invalid(format!(
+                "valueAssertion '{}' source.file '{}' must be a literal path, not a glob",
+                a.id, a.source.file
+            )));
+        }
+        if a.source.pointer.is_empty() {
+            return Err(ContractError::Invalid(format!(
+                "valueAssertion '{}' source.pointer must not be empty (the empty pointer is rejected)",
+                a.id
+            )));
+        }
+        if !a.source.pointer.starts_with('/') {
+            return Err(ContractError::Invalid(format!(
+                "valueAssertion '{}' source.pointer '{}' must be a JSON pointer starting with '/'",
+                a.id, a.source.pointer
+            )));
+        }
+        match a.source.format.as_deref() {
+            None => {
+                if infer_source_format(&a.source.file).is_none() {
+                    return Err(ContractError::Invalid(format!(
+                        "valueAssertion '{}' source.file '{}' has an unknown extension and no explicit source.format (expected 'json' or 'yaml')",
+                        a.id, a.source.file
+                    )));
+                }
+            }
+            Some("json") | Some("yaml") => {}
+            Some("toml") => {
+                return Err(ContractError::Invalid(format!(
+                    "valueAssertion '{}' source.format 'toml' is reserved and not implemented",
+                    a.id
+                )));
+            }
+            Some(other) => {
+                return Err(ContractError::Invalid(format!(
+                    "valueAssertion '{}' has invalid source.format '{other}' (expected 'json' or 'yaml')",
+                    a.id
+                )));
+            }
+        }
+        if contract.document_type(&a.claim.document_type).is_none() {
+            return Err(ContractError::Invalid(format!(
+                "valueAssertion '{}' references unknown documentType '{}'",
+                a.id, a.claim.document_type
+            )));
+        }
+        let re = regex::Regex::new(&a.claim.pattern).map_err(|e| {
+            ContractError::Invalid(format!(
+                "valueAssertion '{}' has invalid claim.pattern '{}': {e}",
+                a.id, a.claim.pattern
+            ))
+        })?;
+        if re.captures_len() != 2 {
+            return Err(ContractError::Invalid(format!(
+                "valueAssertion '{}' claim.pattern must contain exactly one capture group",
+                a.id
+            )));
+        }
+        if a.claim.match_ != "every" {
+            return Err(ContractError::Invalid(format!(
+                "valueAssertion '{}' has invalid claim.match '{}' (expected 'every')",
+                a.id, a.claim.match_
+            )));
+        }
+    }
+    if let Some(fresh) = &contract.freshness {
+        if fresh.orphan_documents.enabled {
+            if fresh.orphan_documents.entry_points.is_empty() {
+                return Err(ContractError::Invalid(
+                    "freshness.orphanDocuments.entryPoints must not be empty when enabled"
+                        .to_string(),
+                ));
+            }
+            for ep in &fresh.orphan_documents.entry_points {
+                if ep.trim().is_empty() {
+                    return Err(ContractError::Invalid(
+                        "freshness.orphanDocuments.entryPoints contains an empty path".to_string(),
+                    ));
+                }
+                reject_unsafe_pattern("freshness.orphanDocuments.entryPoints", ep)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -463,6 +669,218 @@ mod tests {
         );
         let err = validate_contract(&c).unwrap_err().to_string();
         assert!(err.contains("allowedDocumentTypes"), "unexpected: {err}");
+    }
+
+    fn valid_assertion() -> serde_json::Value {
+        serde_json::json!({
+            "id": "api-version",
+            "source": { "file": "api/openapi.json", "pointer": "/info/version" },
+            "claim": {
+                "documentType": "adr",
+                "pattern": "API version:\\s*([0-9]+\\.[0-9]+\\.[0-9]+)"
+            }
+        })
+    }
+
+    fn contract_with_assertions(assertions: serde_json::Value) -> Contract {
+        let mut c = sample();
+        c.value_assertions = serde_json::from_value(assertions).unwrap();
+        c
+    }
+
+    #[test]
+    fn accepts_valid_value_assertions_and_freshness() {
+        let mut c = contract_with_assertions(serde_json::json!([
+            valid_assertion(),
+            {
+                "id": "flag-default",
+                "source": { "file": "config/defaults.yaml", "pointer": "/feature/on", "format": "yaml" },
+                "claim": { "documentType": "adr", "pattern": "enabled: (true|false)", "match": "every" }
+            }
+        ]));
+        c.document_types[0].historical = true;
+        c.freshness = Some(
+            serde_json::from_value(serde_json::json!({
+                "checkImages": true,
+                "orphanDocuments": { "enabled": true, "entryPoints": ["README.md"] }
+            }))
+            .unwrap(),
+        );
+        assert!(validate_contract(&c).is_ok());
+    }
+
+    #[test]
+    fn assertion_match_defaults_to_every_and_format_inferred() {
+        let c = contract_with_assertions(serde_json::json!([valid_assertion()]));
+        assert_eq!(c.value_assertions[0].claim.match_, "every");
+        assert!(c.value_assertions[0].source.format.is_none());
+        assert!(validate_contract(&c).is_ok());
+        // `.yml` also infers to yaml.
+        let mut c2 = c.clone();
+        c2.value_assertions[0].source.file = "config/a.yml".to_string();
+        assert!(validate_contract(&c2).is_ok());
+    }
+
+    #[test]
+    fn rejects_duplicate_value_assertion_ids() {
+        let c = contract_with_assertions(serde_json::json!([valid_assertion(), valid_assertion()]));
+        let err = validate_contract(&c).unwrap_err().to_string();
+        assert!(
+            err.contains("duplicate valueAssertion"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_empty_value_assertion_id() {
+        let mut v = valid_assertion();
+        v["id"] = serde_json::json!("  ");
+        let c = contract_with_assertions(serde_json::json!([v]));
+        let err = validate_contract(&c).unwrap_err().to_string();
+        assert!(err.contains("valueAssertions[].id"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn rejects_unsafe_assertion_source_paths() {
+        for file in ["../secret.json", "/abs/path.json", "docs/*.json"] {
+            let mut v = valid_assertion();
+            v["source"]["file"] = serde_json::json!(file);
+            let c = contract_with_assertions(serde_json::json!([v]));
+            let err = validate_contract(&c).unwrap_err().to_string();
+            assert!(err.contains("source.file"), "{file}: unexpected: {err}");
+        }
+    }
+
+    #[test]
+    fn rejects_empty_and_relative_assertion_pointers() {
+        for pointer in ["", "info/version"] {
+            let mut v = valid_assertion();
+            v["source"]["pointer"] = serde_json::json!(pointer);
+            let c = contract_with_assertions(serde_json::json!([v]));
+            let err = validate_contract(&c).unwrap_err().to_string();
+            assert!(
+                err.contains("source.pointer"),
+                "{pointer:?}: unexpected: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_extension_without_format() {
+        let mut v = valid_assertion();
+        v["source"]["file"] = serde_json::json!("Cargo.toml");
+        let c = contract_with_assertions(serde_json::json!([v]));
+        let err = validate_contract(&c).unwrap_err().to_string();
+        assert!(err.contains("unknown extension"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn rejects_reserved_toml_format() {
+        let mut v = valid_assertion();
+        v["source"]["file"] = serde_json::json!("Cargo.toml");
+        v["source"]["format"] = serde_json::json!("toml");
+        let c = contract_with_assertions(serde_json::json!([v]));
+        let err = validate_contract(&c).unwrap_err().to_string();
+        assert!(err.contains("reserved"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn rejects_invalid_source_format() {
+        let mut v = valid_assertion();
+        v["source"]["format"] = serde_json::json!("xml");
+        let c = contract_with_assertions(serde_json::json!([v]));
+        let err = validate_contract(&c).unwrap_err().to_string();
+        assert!(err.contains("source.format"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn rejects_unknown_assertion_document_type() {
+        let mut v = valid_assertion();
+        v["claim"]["documentType"] = serde_json::json!("missing");
+        let c = contract_with_assertions(serde_json::json!([v]));
+        let err = validate_contract(&c).unwrap_err().to_string();
+        assert!(err.contains("unknown documentType"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn rejects_bad_or_wrong_arity_claim_patterns() {
+        for pattern in ["([unclosed", "API version: [0-9]+", "(a)-(b)", "(a)(b)"] {
+            let mut v = valid_assertion();
+            v["claim"]["pattern"] = serde_json::json!(pattern);
+            let c = contract_with_assertions(serde_json::json!([v]));
+            let err = validate_contract(&c).unwrap_err().to_string();
+            assert!(
+                err.contains("claim.pattern"),
+                "{pattern:?}: unexpected: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_claim_match() {
+        let mut v = valid_assertion();
+        v["claim"]["match"] = serde_json::json!("any");
+        let c = contract_with_assertions(serde_json::json!([v]));
+        let err = validate_contract(&c).unwrap_err().to_string();
+        assert!(err.contains("claim.match"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn rejects_unknown_fields_in_new_objects() {
+        let bad: Result<Contract, _> = serde_json::from_str(
+            r#"{"schemaVersion":1,"documentTypes":[{"name":"adr","paths":["docs/*.md"]}],"valueAssertions":[{"id":"a","source":{"file":"a.json","pointer":"/b","bogus":1},"claim":{"documentType":"adr","pattern":"(x)"}}]}"#,
+        );
+        assert!(bad.is_err());
+        let bad: Result<Contract, _> = serde_json::from_str(
+            r#"{"schemaVersion":1,"documentTypes":[{"name":"adr","paths":["docs/*.md"]}],"freshness":{"bogus":true}}"#,
+        );
+        assert!(bad.is_err());
+        let bad: Result<DocumentType, _> =
+            serde_json::from_str(r#"{"name":"adr","paths":["docs/*.md"],"historical":"yes"}"#);
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn historical_defaults_to_false_and_freshness_absent() {
+        let c = sample();
+        assert!(!c.document_types[0].historical);
+        assert!(c.freshness.is_none());
+        assert!(validate_contract(&c).is_ok());
+    }
+
+    #[test]
+    fn freshness_entry_points_default_and_validation() {
+        // Defaults: check off, orphan disabled, entry points README.md.
+        let fresh: FreshnessConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!fresh.check_images);
+        assert!(!fresh.orphan_documents.enabled);
+        assert_eq!(fresh.orphan_documents.entry_points, vec!["README.md"]);
+        // Enabled with empty entry points is a load error.
+        let mut c = sample();
+        c.freshness = Some(
+            serde_json::from_value(serde_json::json!({
+                "orphanDocuments": { "enabled": true, "entryPoints": [] }
+            }))
+            .unwrap(),
+        );
+        let err = validate_contract(&c).unwrap_err().to_string();
+        assert!(err.contains("entryPoints"), "unexpected: {err}");
+        // Disabled with empty entry points is fine (feature off).
+        c.freshness = Some(
+            serde_json::from_value(serde_json::json!({
+                "orphanDocuments": { "enabled": false, "entryPoints": [] }
+            }))
+            .unwrap(),
+        );
+        assert!(validate_contract(&c).is_ok());
+        // Unsafe entry points are rejected when enabled.
+        c.freshness = Some(
+            serde_json::from_value(serde_json::json!({
+                "orphanDocuments": { "enabled": true, "entryPoints": ["../evil.md"] }
+            }))
+            .unwrap(),
+        );
+        assert!(validate_contract(&c).is_err());
     }
 
     #[test]

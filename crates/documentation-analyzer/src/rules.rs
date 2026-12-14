@@ -563,6 +563,7 @@ mod tests {
             section_aliases,
             banned_placeholders: Some(vec!["ZZZ-NEVER-MATCHES-PLACEHOLDER".to_string()]),
             id_pattern: None,
+            historical: false,
         };
         Contract {
             schema_version: 1,
@@ -571,6 +572,8 @@ mod tests {
             protected: documentation_contract::ProtectedConfig::default(),
             exceptions: Vec::new(),
             over_documentation: None,
+            value_assertions: Vec::new(),
+            freshness: None,
         }
     }
 

@@ -223,6 +223,17 @@ pub fn check_against_trusted(
                         "sectionOrder changed".to_string(),
                     ));
                 }
+                // historical (ADR 0006): newly exempting a live type from
+                // valueAssertions (and the orphan check) weakens
+                // enforcement. Un-archiving (true -> false) only tightens
+                // and stays silent.
+                if !tdt.historical && cdt.historical {
+                    diagnostics.push(mk_relax(
+                        "DOC202",
+                        &tdt.name,
+                        "historical was enabled".to_string(),
+                    ));
+                }
                 // paths: removed patterns narrow the match set, letting
                 // previously classified files fall out of this type (onto
                 // DOC010 or a weaker first-match type). Added patterns only
@@ -399,6 +410,60 @@ pub fn check_against_trusted(
             }
         }
     }
+    // DOC202: valueAssertions (ADR 0006). Removing an assertion drops a
+    // value-consistency obligation. Any source/claim edit changes what is
+    // verified, so every change flags (fail-closed, Owner approves).
+    // Adding assertions only tightens and stays silent.
+    for a in &trusted.value_assertions {
+        match candidate.value_assertions.iter().find(|c| c.id == a.id) {
+            None => diagnostics.push(mk_relax(
+                "DOC202",
+                &a.id,
+                format!("valueAssertion '{}' was removed from the contract", a.id),
+            )),
+            Some(c) => {
+                if c != a {
+                    diagnostics.push(mk_relax(
+                        "DOC202",
+                        &a.id,
+                        format!("valueAssertion '{}' source/claim changed", a.id),
+                    ));
+                }
+            }
+        }
+    }
+    // DOC202: freshness (ADR 0007). Enabling either check or widening
+    // entryPoints only adds diagnostics (tightening, silent). Disabling a
+    // previously enabled check or narrowing entryPoints weakens and flags.
+    {
+        let t = effective_freshness(trusted);
+        let c = effective_freshness(candidate);
+        if t.check_images && !c.check_images {
+            diagnostics.push(mk_relax(
+                "DOC202",
+                "freshness",
+                "freshness.checkImages was disabled".to_string(),
+            ));
+        }
+        if t.orphan_enabled && !c.orphan_enabled {
+            diagnostics.push(mk_relax(
+                "DOC202",
+                "freshness",
+                "freshness.orphanDocuments was disabled".to_string(),
+            ));
+        }
+        if t.orphan_enabled && c.orphan_enabled {
+            for ep in &t.entry_points {
+                if !c.entry_points.contains(ep) {
+                    diagnostics.push(mk_relax(
+                        "DOC202",
+                        "freshness",
+                        format!("freshness.orphanDocuments entryPoint '{ep}' was removed"),
+                    ));
+                }
+            }
+        }
+    }
     // DOC206 (error): removed protected.paths entries (protection dropped).
     for p in &trusted.protected.paths {
         if !candidate.protected.paths.iter().any(|c| c == p) {
@@ -520,6 +585,29 @@ fn change_strength(change: &str) -> u8 {
         "modified" => 1,
         "added" => 0,
         _ => 0,
+    }
+}
+
+/// Effective freshness policy with "absent means off" normalized, so a
+/// missing `freshness` object compares equal to an explicitly all-off one.
+struct EffectiveFreshness {
+    check_images: bool,
+    orphan_enabled: bool,
+    entry_points: Vec<String>,
+}
+
+fn effective_freshness(contract: &Contract) -> EffectiveFreshness {
+    match &contract.freshness {
+        None => EffectiveFreshness {
+            check_images: false,
+            orphan_enabled: false,
+            entry_points: Vec::new(),
+        },
+        Some(f) => EffectiveFreshness {
+            check_images: f.check_images,
+            orphan_enabled: f.orphan_documents.enabled,
+            entry_points: f.orphan_documents.entry_points.clone(),
+        },
     }
 }
 
@@ -1162,6 +1250,272 @@ mod tests {
         assert!(
             diags2.is_empty(),
             "alias removal is a tightening, must stay silent, got: {diags2:?}"
+        );
+    }
+
+    fn assertion(id: &str) -> serde_json::Value {
+        json!({
+            "id": id,
+            "source": { "file": "api/openapi.json", "pointer": "/info/version" },
+            "claim": {
+                "documentType": "guide",
+                "pattern": "API version:\\s*([0-9]+\\.[0-9]+\\.[0-9]+)"
+            }
+        })
+    }
+
+    fn full_contract(
+        dt_patch: impl Fn(&mut serde_json::Value),
+        assertions: serde_json::Value,
+        freshness: serde_json::Value,
+    ) -> Contract {
+        let mut dt = json!({
+            "name": "guide",
+            "paths": ["docs/*.md"],
+        });
+        dt_patch(&mut dt);
+        serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "documentTypes": [dt],
+            "changeRequirements": [],
+            "protected": {"paths": []},
+            "valueAssertions": assertions,
+            "freshness": freshness
+        }))
+        .unwrap()
+    }
+
+    fn bare_contract() -> Contract {
+        full_contract(|_| {}, json!([]), json!({}))
+    }
+
+    #[test]
+    fn historical_enable_is_doc202_unarchive_is_silent() {
+        let (t, c) = (
+            full_contract(
+                |dt| {
+                    dt["historical"] = json!(false);
+                },
+                json!([]),
+                json!({}),
+            ),
+            full_contract(
+                |dt| {
+                    dt["historical"] = json!(true);
+                },
+                json!([]),
+                json!({}),
+            ),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags).iter().any(|d| d
+                .actual
+                .as_deref()
+                .unwrap_or("")
+                .contains("historical was enabled")),
+            "false -> true must flag, got: {diags:?}"
+        );
+        // Un-archiving only re-applies checks: silent.
+        let mut diags2 = Vec::new();
+        check_against_trusted(Path::new("."), &c, &t, &[], &mut diags2);
+        assert!(
+            diags2.is_empty(),
+            "true -> false is a tightening, must stay silent, got: {diags2:?}"
+        );
+    }
+
+    #[test]
+    fn removed_value_assertion_is_doc202() {
+        let (t, c) = (
+            full_contract(
+                |_| {},
+                json!([assertion("keep"), assertion("drop")]),
+                json!({}),
+            ),
+            full_contract(|_| {}, json!([assertion("keep")]), json!({})),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags).iter().any(|d| d
+                .actual
+                .as_deref()
+                .unwrap_or("")
+                .contains("'drop' was removed")),
+            "removed assertion must flag, got: {diags:?}"
+        );
+        assert!(
+            !doc202s(&diags)
+                .iter()
+                .any(|d| d.actual.as_deref().unwrap_or("").contains("'keep'")),
+            "kept assertion must not flag, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn added_value_assertion_is_silent() {
+        let (t, c) = (
+            bare_contract(),
+            full_contract(|_| {}, json!([assertion("new")]), json!({})),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            diags.is_empty(),
+            "adding an assertion only tightens, must stay silent, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn any_assertion_source_or_claim_change_is_doc202() {
+        let base = assertion("a");
+        let variants: Vec<(&str, serde_json::Value)> = vec![
+            (
+                "source.file",
+                json!({"id": "a", "source": { "file": "other.json", "pointer": "/info/version" }, "claim": base["claim"]}),
+            ),
+            (
+                "source.pointer",
+                json!({"id": "a", "source": { "file": "api/openapi.json", "pointer": "/other" }, "claim": base["claim"]}),
+            ),
+            (
+                "source.format",
+                json!({"id": "a", "source": { "file": "api/openapi.json", "pointer": "/info/version", "format": "yaml" }, "claim": base["claim"]}),
+            ),
+            (
+                "claim.documentType",
+                json!({"id": "a", "source": base["source"], "claim": { "documentType": "other", "pattern": base["claim"]["pattern"] }}),
+            ),
+            (
+                "claim.pattern",
+                json!({"id": "a", "source": base["source"], "claim": { "documentType": "guide", "pattern": "v([0-9]+)" }}),
+            ),
+            (
+                "claim.match",
+                json!({"id": "a", "source": base["source"], "claim": { "documentType": "guide", "pattern": base["claim"]["pattern"], "match": "every" }}),
+            ),
+        ];
+        for (label, changed) in variants {
+            // `match: every` explicit equals the default: silent.
+            let t = full_contract(|_| {}, json!([base]), json!({}));
+            let c = full_contract(|_| {}, json!([changed]), json!({}));
+            let mut diags = Vec::new();
+            check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+            if label == "claim.match" {
+                assert!(
+                    diags.is_empty(),
+                    "explicit default match must stay silent, got: {diags:?}"
+                );
+            } else {
+                assert!(
+                    doc202s(&diags).iter().any(|d| d
+                        .actual
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("source/claim changed")),
+                    "{label} change must flag (fail-closed), got: {diags:?}"
+                );
+            }
+        }
+        // Identical assertions stay silent.
+        let t = full_contract(|_| {}, json!([assertion("a")]), json!({}));
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &t, &[], &mut diags);
+        assert!(
+            diags.is_empty(),
+            "identical assertions must be silent, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn freshness_disables_are_doc202_enables_are_silent() {
+        let on = json!({
+            "checkImages": true,
+            "orphanDocuments": { "enabled": true, "entryPoints": ["README.md"] }
+        });
+        let off = json!({});
+        // Disabling fires.
+        let (t, c) = (
+            full_contract(|_| {}, json!([]), on.clone()),
+            full_contract(|_| {}, json!([]), off.clone()),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags).iter().any(|d| d
+                .actual
+                .as_deref()
+                .unwrap_or("")
+                .contains("checkImages was disabled")),
+            "checkImages disable must flag, got: {diags:?}"
+        );
+        assert!(
+            doc202s(&diags).iter().any(|d| d
+                .actual
+                .as_deref()
+                .unwrap_or("")
+                .contains("orphanDocuments was disabled")),
+            "orphan disable must flag, got: {diags:?}"
+        );
+        // Enabling only adds diagnostics: silent.
+        let mut diags2 = Vec::new();
+        check_against_trusted(Path::new("."), &c, &t, &[], &mut diags2);
+        assert!(
+            diags2.is_empty(),
+            "enabling checks is a tightening, must stay silent, got: {diags2:?}"
+        );
+        // Absent freshness equals explicitly all-off.
+        let absent: Contract = serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "documentTypes": [{"name": "guide", "paths": ["docs/*.md"]}],
+            "changeRequirements": [],
+            "protected": {"paths": []}
+        }))
+        .unwrap();
+        let mut diags3 = Vec::new();
+        check_against_trusted(
+            Path::new("."),
+            &absent,
+            &full_contract(|_| {}, json!([]), off),
+            &[],
+            &mut diags3,
+        );
+        assert!(
+            diags3.is_empty(),
+            "absent vs all-off must compare equal, got: {diags3:?}"
+        );
+    }
+
+    #[test]
+    fn entry_point_narrowing_is_doc202_widening_is_silent() {
+        let narrow = |from: serde_json::Value, to: serde_json::Value| {
+            let (t, c) = (
+                full_contract(|_| {}, json!([]), from),
+                full_contract(|_| {}, json!([]), to),
+            );
+            let mut diags = Vec::new();
+            check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+            diags
+        };
+        let diags = narrow(
+            json!({"orphanDocuments": { "enabled": true, "entryPoints": ["README.md", "AGENTS.md"] }}),
+            json!({"orphanDocuments": { "enabled": true, "entryPoints": ["README.md"] }}),
+        );
+        assert!(
+            doc202s(&diags)
+                .iter()
+                .any(|d| d.actual.as_deref().unwrap_or("").contains("AGENTS.md")),
+            "narrowed entryPoints must flag, got: {diags:?}"
+        );
+        let diags = narrow(
+            json!({"orphanDocuments": { "enabled": true, "entryPoints": ["README.md"] }}),
+            json!({"orphanDocuments": { "enabled": true, "entryPoints": ["README.md", "AGENTS.md"] }}),
+        );
+        assert!(
+            diags.is_empty(),
+            "widened entryPoints only tightens, must stay silent, got: {diags:?}"
         );
     }
 

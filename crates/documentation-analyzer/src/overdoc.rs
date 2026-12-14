@@ -137,6 +137,8 @@ mod tests {
                 max_added_documents: None,
                 allowed_document_types: None,
             }),
+            value_assertions: Vec::new(),
+            freshness: None,
         }
     }
 

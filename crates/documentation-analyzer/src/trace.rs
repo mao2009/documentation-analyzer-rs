@@ -306,6 +306,8 @@ mod tests {
             protected: documentation_contract::ProtectedConfig::default(),
             exceptions: Vec::new(),
             over_documentation: None,
+            value_assertions: Vec::new(),
+            freshness: None,
         }
     }
 
