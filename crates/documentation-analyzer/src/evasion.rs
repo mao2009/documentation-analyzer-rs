@@ -471,10 +471,7 @@ pub fn check_against_trusted(
     // can only shrink the reachable set (more orphans reported) and stays
     // silent as a tightening. Same-set reorders compare equal and stay
     // silent; a swap (add + remove) flags via its added member.
-    // NOTE: ADR 0007 words this as "narrowing entryPoints" flagging; the
-    // implemented direction above is the correct reachability semantics
-    // (more roots = fewer orphans = weaker). ADR wording alignment is a
-    // supervisor follow-up, not a code change here.
+    // (ADR 0007 §Trusted-contract interplay states the same direction.)
     {
         let t = effective_freshness(trusted);
         let c = effective_freshness(candidate);

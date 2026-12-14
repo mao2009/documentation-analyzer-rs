@@ -101,7 +101,7 @@ Stable IDs, deterministic order (rule, path, line). Marks: ✅ enforced, 🔶 pl
 | DOC003 | ✅ | Empty section |
 | DOC004 | ✅ | Filename violation |
 | DOC005 | 🔶 planned | Placement violation (beyond `paths` classification) |
-| DOC006 | ✅ | Missing required metadata / duplicate metadata key |
+| DOC006 | ✅ | Missing/unfilled required metadata (incl. `-` template marker, refused front matter) |
 | DOC007 | ✅ | Invalid metadata value (incl. duplicate front-matter keys) |
 | DOC008 | ✅ | Duplicate document id, filename/id mismatch, `idPattern` violation |
 | DOC009 | ✅ | Broken reference/link (local only; external URLs never fetched) |
