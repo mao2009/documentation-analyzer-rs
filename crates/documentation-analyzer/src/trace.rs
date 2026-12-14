@@ -1,6 +1,9 @@
 //! Traceability checks (DOC009 / DOC301 subset for P0).
 //!
-//! - Local relative links must resolve to an existing file in the repo.
+//! - Local relative links and `![image]` targets must resolve to an
+//!   existing file in the repo. Images are parsed into their own vec (see
+//!   `markdown::ParsedMarkdown::images`) and checked here with DOC009
+//!   semantics, but reported with image-specific wording.
 //! - External (http/https) links are never fetched (no network by default).
 //! - `file#anchor` anchors are validated case-insensitively against the
 //!   target document's headings when the target is classified markdown.
@@ -26,127 +29,183 @@ pub fn check_traceability(
         if doc.document_type.is_none() {
             continue;
         }
-        // Deduplicate identical targets per file to avoid spam.
-        let mut seen = std::collections::BTreeSet::new();
+        // Deduplicate identical targets per file to avoid spam. Links and
+        // images carry separate dedup sets so a path used both as a link
+        // and as an image reports each broken use once, with its own
+        // wording.
+        let mut seen_links = std::collections::BTreeSet::new();
         for link in &doc.parsed.links {
-            let target = link.target.trim();
-            if target.is_empty() {
-                continue; // handled by DOC009-empty in rules.rs
-            }
-            // External links are never fetched (no network by default).
-            // http/https/mailto keep their historical prefix check; any other
-            // URI scheme (ftp:, tel:, data:, file:, custom:, ...) is also
-            // treated as external and skipped.
-            if target.starts_with("http://")
-                || target.starts_with("https://")
-                || target.starts_with("mailto:")
-            {
-                continue; // external: no network by default
-            }
-            if link_scheme(target).is_some() {
-                continue; // external-skipped: non-local scheme
-            }
-            if target.starts_with('#') {
-                // In-document anchor.
-                let anchor = target.trim_start_matches('#');
-                if !anchor_exists(&doc.parsed.sections, anchor) && !seen.insert(target.to_string())
-                {
-                    continue;
-                }
-                if !anchor_exists(&doc.parsed.sections, anchor) {
-                    diagnostics.push(Diagnostic {
-                        id: "DOC009".to_string(),
-                        severity: Severity::Error,
-                        message: format!("broken anchor '{target}' in {}", doc.rel),
-                        document_type: doc.document_type.clone(),
-                        path: doc.rel.clone(),
-                        line: Some(link.line),
-                        column: None,
-                        contract_ref: None,
-                        expected: Some("existing section anchor".to_string()),
-                        actual: Some(target.to_string()),
-                        remediation: Some("Fix the anchor or add the missing section.".to_string()),
-                    });
-                }
-                continue;
-            }
-            let (raw_file_part, anchor) = match target.split_once('#') {
-                Some((f, a)) => (f, Some(a)),
-                None => (target, None),
-            };
-            // Strip URL query strings (?..) before file resolution so
-            // `doc.md?x=1` and `doc.md?x=1#anchor` resolve to `doc.md`.
-            let file_part = raw_file_part.split('?').next().unwrap_or("");
-            if file_part.is_empty() {
-                continue;
-            }
-            // Resolve relative to the doc's directory, lexically normalizing
-            // `.` and `..` so legitimate parent traversal works. Only a
-            // normalized path that still escapes the root is an error.
-            let base = Path::new(&doc.rel)
-                .parent()
-                .unwrap_or_else(|| Path::new(""));
-            let joined = base.join(file_part);
-            let normalized = lexical_normalize(&joined);
-            if normalized.starts_with("..") || Path::new(&normalized).is_absolute() {
-                diagnostics.push(Diagnostic {
-                    id: "DOC009".to_string(),
-                    severity: Severity::Error,
-                    message: format!("link escapes repository: '{target}' in {}", doc.rel),
-                    document_type: doc.document_type.clone(),
-                    path: doc.rel.clone(),
-                    line: Some(link.line),
-                    column: None,
-                    contract_ref: None,
-                    expected: Some("in-repository path".to_string()),
-                    actual: Some(target.to_string()),
-                    remediation: Some("Point the link inside the repository.".to_string()),
-                });
-                continue;
-            }
-            let exists_on_disk = is_regular_file(root, &normalized);
-            let known_target = known.get(normalized.as_str());
-            if !exists_on_disk && known_target.is_none() {
-                if !seen.insert(target.to_string()) {
-                    continue;
-                }
-                diagnostics.push(Diagnostic {
-                    id: "DOC009".to_string(),
-                    severity: Severity::Error,
-                    message: format!("broken link '{target}' in {}", doc.rel),
-                    document_type: doc.document_type.clone(),
-                    path: doc.rel.clone(),
-                    line: Some(link.line),
-                    column: None,
-                    contract_ref: None,
-                    expected: Some("existing file".to_string()),
-                    actual: Some(target.to_string()),
-                    remediation: Some("Fix the path or create the target document.".to_string()),
-                });
-                continue;
-            }
-            if let (Some(anchor), Some(target_doc)) = (anchor, known_target) {
-                if !anchor_exists(&target_doc.parsed.sections, anchor) {
-                    diagnostics.push(Diagnostic {
-                        id: "DOC009".to_string(),
-                        severity: Severity::Error,
-                        message: format!("broken anchor '{target}' in {}", doc.rel),
-                        document_type: doc.document_type.clone(),
-                        path: doc.rel.clone(),
-                        line: Some(link.line),
-                        column: None,
-                        contract_ref: None,
-                        expected: Some("existing section anchor".to_string()),
-                        actual: Some(target.to_string()),
-                        remediation: Some("Fix the anchor or add the missing section.".to_string()),
-                    });
-                }
-            }
-            // DOC301: required references are P1 (contract has no
-            // requiredReferences field yet); missing-link detection above is
-            // the P0 subset.
+            check_target(
+                root,
+                &known,
+                doc,
+                &link.target,
+                link.line,
+                false,
+                &mut seen_links,
+                diagnostics,
+            );
+        }
+        let mut seen_images = std::collections::BTreeSet::new();
+        for image in &doc.parsed.images {
+            check_target(
+                root,
+                &known,
+                doc,
+                &image.target,
+                image.line,
+                true,
+                &mut seen_images,
+                diagnostics,
+            );
         }
     }
+}
+
+/// Check one link (`is_image == false`) or image target with DOC009
+/// semantics. Image diagnostics keep the same id, severity, and
+/// `expected` values, but use image-specific `message` wording
+/// (`broken image reference '...'`) so authors can tell the reference
+/// kind apart.
+#[allow(clippy::too_many_arguments)]
+fn check_target(
+    root: &Path,
+    known: &std::collections::BTreeMap<&str, &AnalyzedDocument>,
+    doc: &AnalyzedDocument,
+    raw_target: &str,
+    line: u32,
+    is_image: bool,
+    seen: &mut std::collections::BTreeSet<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let target = raw_target.trim();
+    // Noun used for escape diagnostics so images read as images.
+    let noun = if is_image { "image" } else { "link" };
+    if target.is_empty() {
+        return; // handled by DOC009-empty in rules.rs (links only)
+    }
+    // External links are never fetched (no network by default).
+    // http/https/mailto keep their historical prefix check; any other
+    // URI scheme (ftp:, tel:, data:, file:, custom:, ...) is also
+    // treated as external and skipped.
+    if target.starts_with("http://")
+        || target.starts_with("https://")
+        || target.starts_with("mailto:")
+    {
+        return; // external: no network by default
+    }
+    if link_scheme(target).is_some() {
+        return; // external-skipped: non-local scheme
+    }
+    if target.starts_with('#') {
+        // In-document anchor.
+        let anchor = target.trim_start_matches('#');
+        if !anchor_exists(&doc.parsed.sections, anchor) && !seen.insert(target.to_string()) {
+            return;
+        }
+        if !anchor_exists(&doc.parsed.sections, anchor) {
+            diagnostics.push(Diagnostic {
+                id: "DOC009".to_string(),
+                severity: Severity::Error,
+                message: format!("broken anchor '{target}' in {}", doc.rel),
+                document_type: doc.document_type.clone(),
+                path: doc.rel.clone(),
+                line: Some(line),
+                column: None,
+                contract_ref: None,
+                expected: Some("existing section anchor".to_string()),
+                actual: Some(target.to_string()),
+                remediation: Some("Fix the anchor or add the missing section.".to_string()),
+            });
+        }
+        return;
+    }
+    let (raw_file_part, anchor) = match target.split_once('#') {
+        Some((f, a)) => (f, Some(a)),
+        None => (target, None),
+    };
+    // Strip URL query strings (?..) before file resolution so
+    // `doc.md?x=1` and `doc.md?x=1#anchor` resolve to `doc.md`.
+    let file_part = raw_file_part.split('?').next().unwrap_or("");
+    if file_part.is_empty() {
+        return;
+    }
+    // Resolve relative to the doc's directory, lexically normalizing
+    // `.` and `..` so legitimate parent traversal works. Only a
+    // normalized path that still escapes the root is an error.
+    let base = Path::new(&doc.rel)
+        .parent()
+        .unwrap_or_else(|| Path::new(""));
+    let joined = base.join(file_part);
+    let normalized = lexical_normalize(&joined);
+    if normalized.starts_with("..") || Path::new(&normalized).is_absolute() {
+        diagnostics.push(Diagnostic {
+            id: "DOC009".to_string(),
+            severity: Severity::Error,
+            message: format!("{noun} escapes repository: '{target}' in {}", doc.rel),
+            document_type: doc.document_type.clone(),
+            path: doc.rel.clone(),
+            line: Some(line),
+            column: None,
+            contract_ref: None,
+            expected: Some("in-repository path".to_string()),
+            actual: Some(target.to_string()),
+            remediation: Some("Point the link inside the repository.".to_string()),
+        });
+        return;
+    }
+    let exists_on_disk = is_regular_file(root, &normalized);
+    let known_target = known.get(normalized.as_str());
+    if !exists_on_disk && known_target.is_none() {
+        if !seen.insert(target.to_string()) {
+            return;
+        }
+        let (message, remediation) = if is_image {
+            (
+                format!("broken image reference '{target}' in {}", doc.rel),
+                "Fix the path or add the missing image.",
+            )
+        } else {
+            (
+                format!("broken link '{target}' in {}", doc.rel),
+                "Fix the path or create the target document.",
+            )
+        };
+        diagnostics.push(Diagnostic {
+            id: "DOC009".to_string(),
+            severity: Severity::Error,
+            message,
+            document_type: doc.document_type.clone(),
+            path: doc.rel.clone(),
+            line: Some(line),
+            column: None,
+            contract_ref: None,
+            expected: Some("existing file".to_string()),
+            actual: Some(target.to_string()),
+            remediation: Some(remediation.to_string()),
+        });
+        return;
+    }
+    if let (Some(anchor), Some(target_doc)) = (anchor, known_target) {
+        if !anchor_exists(&target_doc.parsed.sections, anchor) {
+            diagnostics.push(Diagnostic {
+                id: "DOC009".to_string(),
+                severity: Severity::Error,
+                message: format!("broken anchor '{target}' in {}", doc.rel),
+                document_type: doc.document_type.clone(),
+                path: doc.rel.clone(),
+                line: Some(line),
+                column: None,
+                contract_ref: None,
+                expected: Some("existing section anchor".to_string()),
+                actual: Some(target.to_string()),
+                remediation: Some("Fix the anchor or add the missing section.".to_string()),
+            });
+        }
+    }
+    // DOC301: required references are P1 (contract has no
+    // requiredReferences field yet); missing-link detection above is
+    // the P0 subset.
 }
 
 /// Returns the URI scheme (lowercased) when `target` starts with
@@ -358,5 +417,106 @@ mod tests {
         assert_eq!(link_scheme("other.md#sec"), None);
         assert_eq!(link_scheme("#sec"), None);
         assert_eq!(link_scheme("./a/b.md"), None);
+    }
+
+    #[test]
+    fn missing_image_target_is_doc009() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc = classified_doc("a.md", "![logo](assets/missing.png)\n");
+        let mut diags = Vec::new();
+        check_traceability(dir.path(), &test_contract(), &[doc], &mut diags);
+        let found = doc009(&diags);
+        assert_eq!(found.len(), 1, "missing image should be DOC009: {diags:#?}");
+        assert_eq!(found[0].severity, Severity::Error);
+        assert!(
+            found[0]
+                .message
+                .contains("broken image reference 'assets/missing.png'"),
+            "image-specific wording: {}",
+            found[0].message
+        );
+        assert_eq!(found[0].expected.as_deref(), Some("existing file"));
+    }
+
+    #[test]
+    fn existing_image_target_passes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("assets")).expect("mkdir assets");
+        std::fs::write(dir.path().join("assets/logo.png"), "fake-png").expect("write image");
+        let doc = classified_doc("a.md", "![logo](assets/logo.png)\n");
+        let mut diags = Vec::new();
+        check_traceability(dir.path(), &test_contract(), &[doc], &mut diags);
+        assert!(
+            doc009(&diags).is_empty(),
+            "existing image should resolve: {diags:#?}"
+        );
+    }
+
+    #[test]
+    fn external_and_data_images_are_skipped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc = classified_doc(
+            "a.md",
+            "![a](https://example.com/a.png) ![b](data:image/png;base64,AAAA)\n",
+        );
+        let mut diags = Vec::new();
+        check_traceability(dir.path(), &test_contract(), &[doc], &mut diags);
+        assert!(
+            doc009(&diags).is_empty(),
+            "external/data images are never fetched: {diags:#?}"
+        );
+    }
+
+    #[test]
+    fn image_in_code_block_is_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc = classified_doc("a.md", "```md\n![fake](missing.png)\n```\n");
+        let mut diags = Vec::new();
+        check_traceability(dir.path(), &test_contract(), &[doc], &mut diags);
+        assert!(
+            doc009(&diags).is_empty(),
+            "code-block images are not structure: {diags:#?}"
+        );
+    }
+
+    #[test]
+    fn image_and_link_to_same_missing_target_report_separately() {
+        // Links and images deduplicate independently: the same missing
+        // path used both ways reports once per reference kind, each with
+        // its own wording.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc = classified_doc("a.md", "[x](gone.png)\n\n![y](gone.png)\n");
+        let mut diags = Vec::new();
+        check_traceability(dir.path(), &test_contract(), &[doc], &mut diags);
+        let found = doc009(&diags);
+        assert_eq!(found.len(), 2, "both uses report: {diags:#?}");
+        let messages: Vec<_> = found.iter().map(|d| d.message.as_str()).collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("broken link 'gone.png'")),
+            "link wording: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("broken image reference 'gone.png'")),
+            "image wording: {messages:?}"
+        );
+    }
+
+    #[test]
+    fn image_escape_stays_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc = classified_doc("docs/a.md", "![x](../../outside.png)\n");
+        let mut diags = Vec::new();
+        check_traceability(dir.path(), &test_contract(), &[doc], &mut diags);
+        let found = doc009(&diags);
+        assert_eq!(found.len(), 1, "expected escape error: {diags:#?}");
+        assert!(
+            found[0].message.contains("image escapes repository"),
+            "image-specific escape wording: {}",
+            found[0].message
+        );
     }
 }
