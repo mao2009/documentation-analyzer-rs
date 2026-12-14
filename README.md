@@ -123,6 +123,8 @@ Stable IDs, deterministic order (rule, path, line). Marks: ✅ enforced, 🔶 pl
 | DOC205 | ✅ | Unapproved exception (trusted-contract diff; replacement counts, not just growth) |
 | DOC206 | ✅ error | Protected path modified without trusted-contract verification |
 | DOC301 | 🔶 partial | Link/anchor integrity enforced; required-reference relations planned |
+| DOC302 | ✅ | Value mismatch between doc claim and structured source (`valueAssertions`) |
+| DOC303 | ✅ enforced-when-enabled | Orphan document unreachable from `freshness.orphanDocuments` entry points |
 | DOC401 | ✅ | Over-documentation / size guard |
 
 ## AI agent workflow

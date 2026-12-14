@@ -292,6 +292,8 @@ fn explain_text(id: &str) -> Result<String, ()> {
         "DOC205" => "DOC205 exception added without approval: remove it or obtain Owner approval.",
         "DOC206" => "DOC206 trusted verification base changed: a protected path changed; CI must use the base-revision contract.",
         "DOC301" => "DOC301 (partial) traceability: broken local links/anchors are enforced today; required-reference relations are planned.",
+        "DOC302" => "DOC302 value mismatch: a regex-captured document claim differs from its structured source value. Comparison is byte-exact against the canonical scalar (strings as-is, shortest-decimal integers, shortest-roundtrip floats, true/false); fenced and inline code never count. Historical document types are exempt. Fix the claim or update the source.",
+        "DOC303" => "DOC303 orphan document: a classified document unreachable from freshness.orphanDocuments entry points (reachability is transitive; entry points, excludes, and historical types are exempt). Link it from an entry-point-reachable page or add an entry point.",
         "DOC401" => "DOC401 over-documentation: the change adds too much, too large, or disallowed documentation. Add only what the change needs.",
         _ => return Err(()),
     };

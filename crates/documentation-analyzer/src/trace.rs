@@ -17,7 +17,7 @@ use crate::{AnalyzedDocument, Diagnostic, Severity};
 
 pub fn check_traceability(
     root: &Path,
-    _contract: &Contract,
+    contract: &Contract,
     documents: &[AnalyzedDocument],
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -47,17 +47,22 @@ pub fn check_traceability(
             );
         }
         let mut seen_images = std::collections::BTreeSet::new();
-        for image in &doc.parsed.images {
-            check_target(
-                root,
-                &known,
-                doc,
-                &image.target,
-                image.line,
-                true,
-                &mut seen_images,
-                diagnostics,
-            );
+        // ADR 0007: image existence is opt-in via freshness.checkImages.
+        // Link checks above always apply; images are skipped entirely
+        // when the sub-check is off so existing contracts are unaffected.
+        if contract.freshness.as_ref().is_some_and(|f| f.check_images) {
+            for image in &doc.parsed.images {
+                check_target(
+                    root,
+                    &known,
+                    doc,
+                    &image.target,
+                    image.line,
+                    true,
+                    &mut seen_images,
+                    diagnostics,
+                );
+            }
         }
     }
 }
@@ -307,7 +312,12 @@ mod tests {
             exceptions: Vec::new(),
             over_documentation: None,
             value_assertions: Vec::new(),
-            freshness: None,
+            // Image tests exercise the opt-in check with the sub-check
+            // enabled; the off-by-default case has its own test below.
+            freshness: Some(documentation_contract::FreshnessConfig {
+                check_images: true,
+                ..Default::default()
+            }),
         }
     }
 
@@ -505,6 +515,22 @@ mod tests {
                 .any(|m| m.contains("broken image reference 'gone.png'")),
             "image wording: {messages:?}"
         );
+    }
+
+    #[test]
+    fn images_skipped_when_check_images_off() {
+        // ADR 0007: image existence is opt-in. Without
+        // freshness.checkImages even a missing image target reports
+        // nothing, so existing contracts are unaffected.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc = classified_doc("a.md", "![logo](assets/missing.png)\n");
+        let off = Contract {
+            freshness: None,
+            ..test_contract()
+        };
+        let mut diags = Vec::new();
+        check_traceability(dir.path(), &off, &[doc], &mut diags);
+        assert!(doc009(&diags).is_empty(), "images are opt-in: {diags:#?}");
     }
 
     #[test]

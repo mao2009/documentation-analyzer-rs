@@ -7,6 +7,7 @@ pub mod adr;
 pub mod change;
 pub mod discovery;
 pub mod evasion;
+pub mod freshness;
 pub mod git;
 pub mod markdown;
 pub mod overdoc;
@@ -194,6 +195,8 @@ pub fn analyze(
     rules::check_documents(root, contract, &documents, &mut diagnostics);
     adr::check_adr(contract, &documents, &mut diagnostics);
     trace::check_traceability(root, contract, &documents, &mut diagnostics);
+    freshness::check_value_assertions(root, contract, &documents, &mut diagnostics);
+    freshness::check(contract, &documents, &mut diagnostics);
     overdoc::check_over_documentation(contract, &documents, &mut diagnostics);
 
     // Git-aware checks (diff obligations + protections). Fail-closed: a
