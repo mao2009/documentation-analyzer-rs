@@ -444,7 +444,7 @@ fn check_one(
     }
 
     // DOC009 (partial): links that look like local references to nowhere are
-    // checked in trace.rs; here we flag empty targets.
+    // checked in trace.rs; here we flag empty targets (links and images).
     for link in &doc.parsed.links {
         if link.target.trim().is_empty() {
             diagnostics.push(Diagnostic {
@@ -459,6 +459,23 @@ fn check_one(
                 expected: Some("non-empty link target".to_string()),
                 actual: Some("empty".to_string()),
                 remediation: Some("Fix or remove the empty link.".to_string()),
+            });
+        }
+    }
+    for image in &doc.parsed.images {
+        if image.target.trim().is_empty() {
+            diagnostics.push(Diagnostic {
+                id: "DOC009".to_string(),
+                severity: Severity::Error,
+                message: format!("empty image target in {}", doc.rel),
+                document_type: Some(dt.name.clone()),
+                path: doc.rel.clone(),
+                line: Some(image.line),
+                column: None,
+                contract_ref: None,
+                expected: Some("non-empty image target".to_string()),
+                actual: Some("empty".to_string()),
+                remediation: Some("Fix or remove the empty image.".to_string()),
             });
         }
     }
