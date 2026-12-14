@@ -237,29 +237,43 @@ fn check_one_assertion(
         if historical.contains(doc.document_type.as_deref().unwrap_or_default()) {
             continue;
         }
-        for section in &doc.parsed.sections {
+        // Section bodies plus the pre-first-heading preamble (parser
+        // keeps it instead of discarding; claims in lead paragraphs must
+        // not be invisible). Preamble matches report no line.
+        let mut bodies: Vec<(String, Option<u32>)> = doc
+            .parsed
+            .sections
+            .iter()
+            .map(|section| (section.body.clone(), Some(section.line)))
+            .collect();
+        if !doc.parsed.preamble.trim().is_empty() {
+            bodies.push((doc.parsed.preamble.clone(), None));
+        }
+        for (body, line) in &bodies {
             // Fenced code never reaches section bodies (parser-level
             // exclusion); inline code spans are stripped locally below.
-            let clean = strip_inline_code_spans(&section.body);
+            let clean = strip_inline_code_spans(body);
             for captures in pattern.captures_iter(&clean) {
                 let Some(claimed) = captures.get(1).map(|m| m.as_str()) else {
                     continue;
                 };
                 if claimed != canonical {
+                    let location = match line {
+                        Some(l) => format!("{}:{l}", doc.rel),
+                        None => format!("{} (preamble)", doc.rel),
+                    };
                     diagnostics.push(Diagnostic {
                         id: "DOC302".to_string(),
                         severity: Severity::Error,
                         message: format!(
-                            "value mismatch ({}) in {}:{}: expected '{canonical}' from {}#{}, found '{claimed}'",
+                            "value mismatch ({}) in {location}: expected '{canonical}' from {}#{}, found '{claimed}'",
                             assertion.id,
-                            doc.rel,
-                            section.line,
                             assertion.source.file,
                             assertion.source.pointer,
                         ),
                         document_type: Some(assertion.claim.document_type.clone()),
                         path: doc.rel.clone(),
-                        line: Some(section.line),
+                        line: *line,
                         column: None,
                         contract_ref: Some(contract_ref.clone()),
                         expected: Some(canonical.clone()),
@@ -963,5 +977,22 @@ mod tests {
             doc303(&diags).is_empty(),
             "unclassified never flagged: {diags:#?}"
         );
+    }
+
+    #[test]
+    fn preamble_claims_are_checked() {
+        // Claim in the lead paragraph (no sections at all) must flag.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_source(dir.path(), "meta.json", r#"{"version": "9.9.9"}"#);
+        let contract = base_contract(serde_json::json!({
+            "valueAssertions": [assertion("v", "meta.json", "/version", "version:\\s*([0-9]+\\.[0-9]+\\.[0-9]+)")],
+        }));
+        let doc = classified_doc("docs/api/v.md", Some("api"), "# API\n\nversion: 1.0.0\n");
+        let mut diags = Vec::new();
+        check_value_assertions(dir.path(), &contract, &[doc], &mut diags);
+        let hits = doc302(&diags);
+        assert_eq!(hits.len(), 1, "preamble claim must flag once: {diags:#?}");
+        assert!(hits[0].line.is_none(), "preamble matches carry no line");
+        assert!(hits[0].message.contains("(preamble)"));
     }
 }

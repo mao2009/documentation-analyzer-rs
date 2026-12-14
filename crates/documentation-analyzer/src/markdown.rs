@@ -27,6 +27,10 @@ pub struct ParsedMarkdown {
     /// so traceability can report them with image-specific wording.
     /// Code-block exclusion applies exactly as for links.
     pub images: Vec<DocLink>,
+    /// Body text before the first heading (document preamble). Section
+    /// rules ignore it, but value-claim scanning must not miss claims
+    /// stated before any heading (e.g. title + lead paragraph docs).
+    pub preamble: String,
     pub code_spans: Vec<String>,
 }
 
@@ -264,6 +268,7 @@ pub fn parse_markdown(text: &str) -> ParsedMarkdown {
                  title: &mut Option<String>,
                  level: &mut u8,
                  body_acc: &mut String,
+                 preamble_acc: &mut Option<String>,
                  line: u32| {
         if let Some(t) = title.take() {
             let blank = body_acc.trim().is_empty();
@@ -277,12 +282,28 @@ pub fn parse_markdown(text: &str) -> ParsedMarkdown {
                 body: std::mem::take(body_acc),
                 body_is_blank: blank,
             });
+        } else if !body_acc.trim().is_empty() {
+            // Pre-first-heading body (including text following the H1
+            // title, whose flush carries an empty body): accumulate as the
+            // preamble instead of discarding it (value-claim scanning
+            // needs it). The first H1 flush contributes nothing.
+            match preamble_acc {
+                Some(existing) => {
+                    existing.push('\n');
+                    existing.push_str(body_acc);
+                    body_acc.clear();
+                }
+                None => {
+                    *preamble_acc = Some(std::mem::take(body_acc));
+                }
+            }
         } else {
             body_acc.clear();
         }
     };
 
     let mut section_start_line: u32 = 1;
+    let mut preamble: Option<String> = None;
     let offset_parser = Parser::new_ext(body, options).into_offset_iter();
     for (event, range) in offset_parser {
         match event {
@@ -292,6 +313,7 @@ pub fn parse_markdown(text: &str) -> ParsedMarkdown {
                     &mut current_title,
                     &mut current_level,
                     &mut current_body,
+                    &mut preamble,
                     section_start_line,
                 );
                 in_heading = true;
@@ -383,6 +405,7 @@ pub fn parse_markdown(text: &str) -> ParsedMarkdown {
         &mut current_title,
         &mut current_level,
         &mut current_body,
+        &mut preamble,
         section_start_line,
     );
 
@@ -399,6 +422,7 @@ pub fn parse_markdown(text: &str) -> ParsedMarkdown {
         sections,
         links,
         images,
+        preamble: preamble.unwrap_or_default(),
         code_spans,
     }
 }
@@ -439,6 +463,19 @@ mod tests {
         let parsed = parse_markdown(md);
         assert_eq!(parsed.sections.len(), 1);
         assert!(parsed.sections[0].body_is_blank);
+    }
+
+    #[test]
+    fn preamble_before_first_heading_is_kept() {
+        // Title + lead paragraph: no H2 sections, but the lead text must
+        // survive as preamble (value-claim scanning depends on it).
+        let md = "# Title\n\nLead paragraph here.\n\nBody continues.\n";
+        let parsed = parse_markdown(md);
+        assert!(parsed.sections.is_empty());
+        assert!(parsed.preamble.contains("Lead paragraph here."));
+        // Empty preamble stays empty when the doc starts with a section.
+        let md2 = "## First\n\nText.\n";
+        assert!(parse_markdown(md2).preamble.trim().is_empty());
     }
 
     #[test]
