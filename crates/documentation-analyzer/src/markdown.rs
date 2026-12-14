@@ -21,6 +21,10 @@ pub struct ParsedMarkdown {
     /// deduplicated). Note serde_yaml rejects duplicate keys, so the
     /// `front_matter` map may be empty when this is non-empty.
     pub duplicate_keys: Vec<String>,
+    /// Set when the raw front-matter block was refused by the YAML
+    /// resource budget before parsing. The map is then empty and the
+    /// document must fail closed, never silently pass.
+    pub front_matter_refused: Option<String>,
     pub sections: Vec<Section>,
     pub links: Vec<DocLink>,
     /// Image destinations (`![alt](target)`), kept separate from `links`
@@ -57,6 +61,89 @@ pub fn normalize_heading(title: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+/// Raw-YAML resource budget (D-3 follow-through, Issue #11).
+///
+/// `serde_yaml` has no depth/alias limits and expands anchors per reference,
+/// so a small input can cost seconds and hundreds of MB (demonstrated:
+/// 1.4 MB alias front matter -> 5.9 s / 613 MB RSS; 500 KB 100K-deep
+/// nesting -> 60.9 s). The 2 MiB document cap bounds input bytes but not
+/// parse cost. This textual pre-scan rejects absurd inputs before parsing:
+/// front matter is metadata and legitimately tiny.
+///
+/// Limits: raw block <= 64 KiB, alias references <= 1000, nesting depth
+/// (flow brackets outside quotes, or block indent/2) <= 200. Conservative:
+/// ordinary metadata never approaches these; over-cap input is an explicit
+/// error, never a silent skip.
+pub const MAX_YAML_BLOCK_BYTES: usize = 64 * 1024;
+pub const MAX_YAML_ALIASES: usize = 1000;
+pub const MAX_YAML_DEPTH: usize = 200;
+
+/// Returns `None` when `raw` fits the YAML resource budget, or a static
+/// reason string when it must be refused before parsing.
+pub(crate) fn yaml_budget_exceeded(raw: &str) -> Option<&'static str> {
+    if raw.len() > MAX_YAML_BLOCK_BYTES {
+        return Some("yaml block exceeds 64 KiB");
+    }
+    let mut aliases = 0usize;
+    let mut flow_depth = 0usize;
+    let mut max_depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    for line in raw.split('\n') {
+        // Block-style depth estimate: leading indent of two spaces per level.
+        let indent = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+        let block_depth = indent / 2;
+        if block_depth > max_depth {
+            max_depth = block_depth;
+        }
+        let mut chars = line.chars().peekable();
+        // Alias references look like `: *name`, `- *name`, `[*name` or start
+        // the scalar; a `*` elsewhere is ordinary content.
+        let mut prev = '\n';
+        while let Some(c) = chars.next() {
+            if in_single {
+                if c == '\'' {
+                    in_single = false;
+                }
+            } else if in_double {
+                if c == '\\' {
+                    chars.next();
+                } else if c == '"' {
+                    in_double = false;
+                }
+            } else {
+                match c {
+                    '\'' => in_single = true,
+                    '"' => in_double = true,
+                    '{' | '[' => {
+                        flow_depth += 1;
+                        if flow_depth > max_depth {
+                            max_depth = flow_depth;
+                        }
+                    }
+                    '}' | ']' => {
+                        flow_depth = flow_depth.saturating_sub(1);
+                    }
+                    '*' if matches!(prev, ':' | '-' | '[' | ',' | ' ' | '\t' | '\n') => {
+                        // Alias definition `&name` does not expand; only
+                        // references multiply nodes. Count references.
+                        aliases += 1;
+                        if aliases > MAX_YAML_ALIASES {
+                            return Some("yaml alias budget exceeded");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            prev = c;
+        }
+        if max_depth > MAX_YAML_DEPTH {
+            return Some("yaml nesting depth exceeded");
+        }
+    }
+    None
 }
 
 /// Split `---` YAML front matter from the body. Returns (front matter,
@@ -215,8 +302,13 @@ pub fn parse_markdown(text: &str) -> ParsedMarkdown {
     let text: &str = &owned;
     let (fm_raw, body, has_fm) = split_front_matter(text);
     let mut front_matter = BTreeMap::new();
+    let mut front_matter_refused: Option<String> = None;
     if let Some(raw) = &fm_raw {
-        if let Ok(map) = serde_yaml::from_str::<serde_yaml::Value>(raw) {
+        if let Some(reason) = yaml_budget_exceeded(raw) {
+            // Refuse before parsing: alias/nesting bombs can cost
+            // seconds and hundreds of MB inside the document size cap.
+            front_matter_refused = Some(reason.to_string());
+        } else if let Ok(map) = serde_yaml::from_str::<serde_yaml::Value>(raw) {
             if let Some(obj) = map.as_mapping() {
                 for (k, v) in obj {
                     let key = match k {
@@ -419,6 +511,7 @@ pub fn parse_markdown(text: &str) -> ParsedMarkdown {
         has_front_matter: has_fm,
         front_matter_raw: fm_raw,
         duplicate_keys,
+        front_matter_refused,
         sections,
         links,
         images,
@@ -476,6 +569,20 @@ mod tests {
         // Empty preamble stays empty when the doc starts with a section.
         let md2 = "## First\n\nText.\n";
         assert!(parse_markdown(md2).preamble.trim().is_empty());
+    }
+
+    #[test]
+    fn yaml_budget_rejects_bombs_and_accepts_normal() {
+        assert!(yaml_budget_exceeded("id: 1\n").is_none());
+        let mut bomb = String::from("a: &a [0]\n");
+        for i in 0..1100 {
+            bomb.push_str(&format!("k{i}: *a\n"));
+        }
+        assert!(yaml_budget_exceeded(&bomb).is_some());
+        let deep = "[\n".repeat(300).replace("[\n", "[");
+        assert!(yaml_budget_exceeded(&deep).is_some());
+        let over = "k: ".to_string() + &"x".repeat(70 * 1024);
+        assert!(yaml_budget_exceeded(&over).is_some());
     }
 
     #[test]

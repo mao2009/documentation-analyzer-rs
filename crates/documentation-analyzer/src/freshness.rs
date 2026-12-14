@@ -463,6 +463,12 @@ fn load_source_value(
     if selected == "json" {
         return serde_json::from_str(&text).map_err(|e| format!("invalid JSON source ({e})"));
     }
+    // YAML is alias/nesting-unbounded in this parser: pre-scan the raw text
+    // so a crafted value source cannot buy seconds and hundreds of MB
+    // inside the document size cap (D-3, Issue #11).
+    if let Some(reason) = crate::markdown::yaml_budget_exceeded(&text) {
+        return Err(format!("yaml source refused ({reason})"));
+    }
     // YAML: exactly one document; a second stream entry is a source-level
     // failure, not a first-document-wins silent pass.
     let mut stream = serde_yaml::Deserializer::from_str(&text);

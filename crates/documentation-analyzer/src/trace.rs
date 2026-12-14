@@ -281,19 +281,37 @@ fn is_regular_file(root: &Path, rel: &str) -> bool {
     }
 }
 
+/// GitHub-style slug comparison: lowercase, non-alphanumerics become
+/// `-`, runs collapse to one, edge dashes trimmed. This accepts both the
+/// exact GitHub slug and common loose variants (`"A / B"` links as `a-b`),
+/// deterministically. Deliberately lenient: anchor checking is a typo net,
+/// not a slug-conformance gate (false negatives are worse than the
+/// residual imprecision, and the rule is documented).
+fn slug(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_dash = true; // trim leading dashes
+    for c in s.to_lowercase().chars() {
+        if c.is_alphanumeric() {
+            out.push(c);
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
 fn anchor_exists(sections: &[crate::markdown::Section], anchor: &str) -> bool {
-    let norm = |s: &str| {
-        s.to_lowercase()
-            .chars()
-            .map(|c| if c.is_alphanumeric() { c } else { '-' })
-            .collect::<String>()
-    };
-    let want = norm(&normalize_heading(anchor));
+    let want = slug(&normalize_heading(anchor));
     let want_raw = normalize_heading(anchor);
     sections.iter().any(|s| {
-        norm(&s.title) == want
+        slug(&s.title) == want
             || normalize_heading(&s.title) == want_raw
-            || normalize_heading(&s.title).replace(' ', "-") == anchor.to_lowercase()
+            || slug(&normalize_heading(&s.title).replace(' ', "-")) == want
     })
 }
 

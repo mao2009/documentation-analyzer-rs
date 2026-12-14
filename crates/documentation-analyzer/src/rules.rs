@@ -344,6 +344,54 @@ fn check_one(
             remediation: Some("Merge the duplicate keys into one entry.".to_string()),
         });
     }
+    // Refused front matter (YAML resource budget) fails closed: the
+    // metadata map is empty and must not silently pass.
+    if let Some(reason) = &doc.parsed.front_matter_refused {
+        if doc.document_type.is_some() {
+            diagnostics.push(Diagnostic {
+                id: "DOC006".to_string(),
+                severity: Severity::Error,
+                message: format!("front matter refused in {}: {reason}", doc.rel),
+                document_type: doc.document_type.clone(),
+                path: doc.rel.clone(),
+                line: Some(1),
+                column: None,
+                contract_ref: doc
+                    .document_type
+                    .as_ref()
+                    .map(|t| format!("documentTypes[{t}].requiredMetadata")),
+                expected: Some("parseable front matter within resource budget".to_string()),
+                actual: Some(reason.clone()),
+                remediation: Some(
+                    "Shrink the front matter (split anchors, reduce nesting).".to_string(),
+                ),
+            });
+        }
+    }
+    // Refused front matter (YAML resource budget) fails closed: the
+    // metadata map is empty and must not silently pass.
+    if let Some(reason) = &doc.parsed.front_matter_refused {
+        if doc.document_type.is_some() {
+            diagnostics.push(Diagnostic {
+                id: "DOC006".to_string(),
+                severity: Severity::Error,
+                message: format!("front matter refused in {}: {reason}", doc.rel),
+                document_type: doc.document_type.clone(),
+                path: doc.rel.clone(),
+                line: Some(1),
+                column: None,
+                contract_ref: doc
+                    .document_type
+                    .as_ref()
+                    .map(|t| format!("documentTypes[{t}].requiredMetadata")),
+                expected: Some("parseable front matter within resource budget".to_string()),
+                actual: Some(reason.clone()),
+                remediation: Some(
+                    "Shrink the front matter (split anchors, reduce nesting).".to_string(),
+                ),
+            });
+        }
+    }
     for key in &dt.required_metadata {
         let unfilled = match doc.parsed.front_matter.get(key) {
             // Absent or blank: unfilled. A lone "-" is the `new`-command

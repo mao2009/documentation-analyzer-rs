@@ -260,3 +260,23 @@ fn dash_template_marker_is_unfilled_metadata() {
         result.diagnostics
     );
 }
+
+#[test]
+fn alias_bomb_front_matter_is_doc006_not_hang() {
+    let mut fm = String::from("---\nid: 0001\nstatus: proposed\na: &a [0,\n");
+    for i in 0..1200 {
+        fm.push_str(&format!("k{i}: *a\n"));
+    }
+    fm.push_str("---\n\n# T\n\n## Context\n\nBody.\n\n## Decision\n\nDone.\n");
+    let (dir, contract) = setup(&[("docs/adr/0001-bomb.md", &fm)]);
+    let result =
+        documentation_analyzer::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.id == "DOC006" && d.message.contains("refused")),
+        "expected refused-FM DOC006, got: {:?}",
+        result.diagnostics
+    );
+}
