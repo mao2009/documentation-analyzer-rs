@@ -334,15 +334,47 @@ fn canonical_scalar(value: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// Load a structured source file and return it as JSON. Reads are
-/// size-capped through the discovery guards (symlink refusal, capped
-/// read, binary probe, UTF-8); format is explicit or inferred from the
-/// extension (`.json`, `.yaml`/`.yml`). Multi-document YAML is rejected.
-fn load_source_value(
-    root: &Path,
-    file: &str,
-    format: Option<&str>,
-) -> Result<serde_json::Value, String> {
+/// Lexical Windows drive/prefix probe that runs on every platform:
+/// `Path::is_absolute` and `Component::Prefix` only fire on Windows, so
+/// `C:/...`, drive-relative `C:...`, and UNC/device `\\...` inputs would
+/// otherwise look like relative paths on Unix. Fail-closed: any match is
+/// an unsafe source path, never a read attempt.
+fn has_windows_drive_or_prefix(file: &str) -> bool {
+    let bytes = file.as_bytes();
+    // Drive letter: `C:/...`, `C:\...`, or drive-relative `C:foo`.
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    // A drive prefix can also hide in a later segment (`x/C:...`), which
+    // the OS would resolve against a drive-relative base on Windows.
+    for part in file.split('/') {
+        let part = part.as_bytes();
+        if part.len() >= 2 && part[0].is_ascii_alphabetic() && part[1] == b':' {
+            return true;
+        }
+    }
+    // UNC / device-namespace prefix (`\\server\...`, `\\?\...`).
+    if file.starts_with("\\\\") {
+        return true;
+    }
+    // Native prefix check for real Windows builds (never fires on Unix;
+    // the lexical probes above cover every platform).
+    if Path::new(file)
+        .components()
+        .any(|c| matches!(c, std::path::Component::Prefix(_)))
+    {
+        return true;
+    }
+    false
+}
+
+/// Join `file` onto `root` lexically and refuse every trust escape:
+/// absolute/Windows-prefixed paths, `..` escapes, and a symlink at ANY
+/// ancestor from `root` (exclusive) to the file (inclusive).
+/// `discovery::read_document_text` only checks the final component, so a
+/// symlinked parent directory would otherwise smuggle outside content in
+/// while the terminal check stays silent. Fail-closed DOC302 detail.
+fn resolve_source_within_root(root: &Path, file: &str) -> Result<std::path::PathBuf, String> {
     // Literal-path guard (the loader enforces the same; fail closed here
     // in case the contract bypassed validation).
     if file.trim().is_empty()
@@ -350,12 +382,61 @@ fn load_source_value(
         || file.starts_with('/')
         || file.starts_with('\\')
         || Path::new(file).is_absolute()
+        || has_windows_drive_or_prefix(file)
     {
         return Err("unsafe source path".to_string());
     }
     if file.chars().any(|ch| matches!(ch, '*' | '?' | '[' | '{')) {
         return Err("source.file must be a literal path, not a glob".to_string());
     }
+    // Lexical normalization: skip empty (duplicate `/`) and `.`
+    // segments; `..` cannot appear (rejected above, substring and
+    // component alike) so the join can never escape `root`.
+    let mut parts: Vec<&str> = Vec::new();
+    for part in file.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return Err("unsafe source path".to_string());
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        return Err("unsafe source path".to_string());
+    }
+    // Ancestry walk: every prefix from `root` (exclusive) to the file
+    // (inclusive) must not be a symlink. `symlink_metadata` never follows
+    // the final component, so this catches smuggled parent directories
+    // as well as terminal links (which the reader below double-checks).
+    // Fixed detail string: no names, no bytes, no secret leakage.
+    let mut candidate = root.to_path_buf();
+    for part in &parts {
+        candidate = candidate.join(part);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err("refused to follow symlink in source path".to_string());
+            }
+            _ => {}
+        }
+    }
+    Ok(candidate)
+}
+
+/// Load a structured source file and return it as JSON. The path is
+/// first resolved lexically inside `root` (escape refusal plus a symlink
+/// check on every ancestor, fail-closed); reads then go through the
+/// discovery guards (capped read, binary probe, UTF-8). Format is
+/// explicit or inferred from the extension (`.json`, `.yaml`/`.yml`).
+/// Multi-document YAML is rejected.
+fn load_source_value(
+    root: &Path,
+    file: &str,
+    format: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    // Ancestry-checked join: lexical normalization, escape refusal,
+    // and a symlink check on every ancestor (fail-closed above).
+    let candidate = resolve_source_within_root(root, file)?;
     let selected = match format {
         Some("json") => "json",
         Some("yaml") => "yaml",
@@ -367,7 +448,7 @@ fn load_source_value(
             }
         },
     };
-    let text = match discovery::read_document_text(&root.join(file)) {
+    let text = match discovery::read_document_text(&candidate) {
         discovery::DocumentReadOutcome::Text(text) => text,
         discovery::DocumentReadOutcome::Io(e) => {
             return Err(format!("missing source file ({e})"));
@@ -994,5 +1075,243 @@ mod tests {
         assert_eq!(hits.len(), 1, "preamble claim must flag once: {diags:#?}");
         assert!(hits[0].line.is_none(), "preamble matches carry no line");
         assert!(hits[0].message.contains("(preamble)"));
+    }
+
+    // VERIFY (Lane B, R2): ancestor symlinks bypass
+    // `discovery::read_document_text`, which only checks the FINAL path
+    // component. `root/linkdir -> realdir` with `linkdir/data.json` reads
+    // as Text today: the hole `load_source_value` must close locally
+    // (Lane B owns only `freshness.rs`).
+    #[cfg(unix)]
+    #[test]
+    fn hole_proof_discovery_reads_through_symlinked_ancestor() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_source(dir.path(), "realdir/data.json", r#"{"v": 1}"#);
+        symlink(dir.path().join("realdir"), dir.path().join("linkdir")).unwrap();
+        match crate::discovery::read_document_text(&dir.path().join("linkdir/data.json")) {
+            crate::discovery::DocumentReadOutcome::Text(t) => assert!(t.contains('1')),
+            other => panic!("hole proof expects Text through ancestor symlink, got {other:?}"),
+        }
+    }
+
+    // RED (pre-fix): the structured-source loader must refuse a source
+    // reached through a symlinked parent directory. Fails while
+    // `load_source_value` delegates to `root.join(file)` unchecked.
+    #[cfg(unix)]
+    #[test]
+    fn parent_dir_symlink_is_refused() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_source(
+            dir.path(),
+            "realdir/data.json",
+            r#"{"package": {"version": "0.4.1"}}"#,
+        );
+        symlink(dir.path().join("realdir"), dir.path().join("linkdir")).unwrap();
+        let err = load_source_value(dir.path(), "linkdir/data.json", None)
+            .expect_err("ancestor symlink must be refused");
+        assert!(err.contains("symlink"), "unexpected detail: {err}");
+        // End-to-end: fail-closed DOC302 on the source path, no leak.
+        let contract = base_contract(serde_json::json!({
+            "valueAssertions": [assertion("v", "linkdir/data.json", "/package/version", VERSION_PATTERN)],
+        }));
+        let doc = classified_doc(
+            "docs/api/version.md",
+            Some("api"),
+            "# Version\n\n## Current\n\nAPI version: 0.4.1\n",
+        );
+        let mut diags = Vec::new();
+        check_value_assertions(dir.path(), &contract, &[doc], &mut diags);
+        let found = doc302(&diags);
+        assert_eq!(found.len(), 1, "ancestor symlink: {diags:#?}");
+        assert_eq!(found[0].path, "linkdir/data.json");
+        assert!(found[0].actual.as_deref().unwrap().contains("symlink"));
+    }
+
+    // Terminal symlinks were already refused by the reader; the ancestry
+    // walk must preserve that (defense in depth, same fixed detail).
+    #[cfg(unix)]
+    #[test]
+    fn terminal_symlink_is_refused() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_source(dir.path(), "realdir/data.json", r#"{"v": "0.4.1"}"#);
+        symlink(
+            dir.path().join("realdir/data.json"),
+            dir.path().join("evil.json"),
+        )
+        .unwrap();
+        let err = load_source_value(dir.path(), "evil.json", None)
+            .expect_err("terminal symlink must be refused");
+        assert!(err.contains("symlink"), "unexpected detail: {err}");
+    }
+
+    // A symlink nested mid-path is an ancestor of the file too.
+    #[cfg(unix)]
+    #[test]
+    fn mid_path_symlink_is_refused() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_source(dir.path(), "realdir/data.json", r#"{"v": "0.4.1"}"#);
+        std::fs::create_dir_all(dir.path().join("wrap")).unwrap();
+        symlink(dir.path().join("realdir"), dir.path().join("wrap/mid")).unwrap();
+        let err = load_source_value(dir.path(), "wrap/mid/data.json", None)
+            .expect_err("mid-path symlink must be refused");
+        assert!(err.contains("symlink"), "unexpected detail: {err}");
+    }
+
+    // Outside-root escapes stay refused (lexical `..`, nested or bare).
+    #[test]
+    fn outside_root_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_source(dir.path(), "data.json", r#"{"v": "0.4.1"}"#);
+        for bad in ["../data.json", "sub/../../evil.json", "a/../..", ".."] {
+            let err = load_source_value(dir.path(), bad, None)
+                .expect_err(&format!("escape must be refused: {bad}"));
+            assert_eq!(err, "unsafe source path", "unexpected detail: {err}");
+        }
+    }
+
+    // Missing files, globs, and bad formats keep their distinct details.
+    #[test]
+    fn missing_glob_and_format_guards_intact() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_source(dir.path(), "data.json", r#"{"v": "0.4.1"}"#);
+        let err = load_source_value(dir.path(), "nope.json", None).expect_err("missing");
+        assert!(err.contains("missing"), "unexpected detail: {err}");
+        let err = load_source_value(dir.path(), "data*.json", None).expect_err("glob");
+        assert!(err.contains("literal path"), "unexpected detail: {err}");
+        let err = load_source_value(dir.path(), "data.json", Some("xml")).expect_err("fmt");
+        assert!(
+            err.contains("invalid source.format"),
+            "unexpected detail: {err}"
+        );
+    }
+
+    // Windows drive/UNC inputs are rejected lexically on EVERY platform
+    // (no filesystem access needed: `Path::is_absolute` cannot see them
+    // on Unix, so the lexical probe owns the refusal).
+    #[test]
+    fn windows_style_paths_rejected_everywhere() {
+        for bad in [
+            "C:/data.json",
+            "C:data.json",
+            "C:\\data.json",
+            "D:rel/path.yaml",
+            "x/C:/y.json",
+            "\\\\server\\share\\data.json",
+        ] {
+            assert!(
+                has_windows_drive_or_prefix(bad),
+                "lexical probe must fire: {bad}"
+            );
+            let dir = tempfile::tempdir().expect("tempdir");
+            let err = load_source_value(dir.path(), bad, None)
+                .expect_err(&format!("windows path must be refused: {bad}"));
+            assert_eq!(err, "unsafe source path", "unexpected detail: {err}");
+        }
+        assert!(!has_windows_drive_or_prefix("data.json"));
+        assert!(!has_windows_drive_or_prefix("config/flags.yaml"));
+        // Single-letter drive-relative (`a:...`) IS a drive prefix.
+        assert!(has_windows_drive_or_prefix("a:b.json"));
+    }
+
+    // Normal nested in-repo reads keep working (JSON + YAML, `./` and
+    // duplicate-`/` spellings normalize to the same file).
+    #[test]
+    fn nested_normal_reads_pass() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_source(
+            dir.path(),
+            "config/nested/data.json",
+            r#"{"package": {"version": "0.4.1"}}"#,
+        );
+        for spelling in [
+            "config/nested/data.json",
+            "./config/nested/data.json",
+            "config//nested/data.json",
+        ] {
+            let value = load_source_value(dir.path(), spelling, None)
+                .unwrap_or_else(|e| panic!("{spelling}: {e}"));
+            assert_eq!(value.pointer("/package/version").unwrap(), "0.4.1");
+        }
+        write_source(
+            dir.path(),
+            "config/nested/flags.yaml",
+            "feature:\n  on: true\n",
+        );
+        let value = load_source_value(dir.path(), "config/nested/flags.yaml", None)
+            .expect("yaml nested read");
+        assert_eq!(value.pointer("/feature/on").unwrap(), true);
+    }
+
+    // Size, binary, and UTF-8 guards still fire after the ancestry pass.
+    #[test]
+    fn size_binary_and_utf8_guards_intact() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Oversized source (>2MiB).
+        {
+            use std::io::Write as _;
+            let path = dir.path().join("big.json");
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(b"{\"v\": \"").unwrap();
+            let chunk = vec![b'x'; 64 * 1024];
+            for _ in 0..33 {
+                f.write_all(&chunk).unwrap();
+            }
+            f.write_all(b"\"}").unwrap();
+        }
+        let err = load_source_value(dir.path(), "big.json", None).expect_err("size");
+        assert!(err.contains("size guard"), "unexpected detail: {err}");
+        // NUL bytes (valid UTF-8 otherwise) are not text.
+        {
+            let path = dir.path().join("nul.json");
+            std::fs::write(&path, b"{\"v\": \"a\x00b\"}").unwrap();
+        }
+        let err = load_source_value(dir.path(), "nul.json", None).expect_err("nul");
+        assert!(err.contains("not text"), "unexpected detail: {err}");
+        // Invalid UTF-8 is not text.
+        {
+            let path = dir.path().join("bad.json");
+            std::fs::write(&path, b"{\"v\": \"\xff\xfe\"}").unwrap();
+        }
+        let err = load_source_value(dir.path(), "bad.json", None).expect_err("utf8");
+        assert!(err.contains("not text"), "unexpected detail: {err}");
+    }
+
+    // Refusal details never carry file bytes: a secret readable only
+    // through the smuggled path must not appear in the diagnostic.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_refusal_leaks_no_content() {
+        use std::os::unix::fs::symlink;
+        const SECRET: &str = "s3cr3t-source-bytes-9f27";
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_source(
+            dir.path(),
+            "realdir/data.json",
+            &format!(r#"{{"token": "{SECRET}"}}"#),
+        );
+        symlink(dir.path().join("realdir"), dir.path().join("linkdir")).unwrap();
+        let err =
+            load_source_value(dir.path(), "linkdir/data.json", None).expect_err("must refuse");
+        assert!(!err.contains(SECRET), "content leaked: {err}");
+        assert!(!err.contains("token"), "content leaked: {err}");
+        let contract = base_contract(serde_json::json!({
+            "valueAssertions": [assertion("t", "linkdir/data.json", "/token", "token ([a-z]+)")],
+        }));
+        let doc = classified_doc("docs/api/t.md", Some("api"), "# T\n\n## C\n\ntoken abc\n");
+        let mut diags = Vec::new();
+        check_value_assertions(dir.path(), &contract, &[doc], &mut diags);
+        let found = doc302(&diags);
+        assert_eq!(found.len(), 1);
+        for field in [
+            &found[0].message,
+            found[0].expected.as_ref().unwrap(),
+            found[0].actual.as_ref().unwrap(),
+        ] {
+            assert!(!field.contains(SECRET), "content leaked: {field}");
+        }
     }
 }
