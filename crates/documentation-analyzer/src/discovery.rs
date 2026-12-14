@@ -105,6 +105,19 @@ pub fn read_document_text(path: &Path) -> DocumentReadOutcome {
     }
 }
 
+/// Metadata-only size pre-check for unclassified files (Lane A).
+/// Returns `Some(len)` only when `symlink_metadata` confirms the file
+/// exceeds [`MAX_DOCUMENT_BYTES`]. Never opens or reads content, so a
+/// huge non-document blob reports DOC401 without a content probe; an
+/// unknown size (missing metadata, races) yields `None` and the caller
+/// lists the file without a diagnostic instead of touching its bytes.
+/// Symlinks are never followed here either (`symlink_metadata` reports
+/// the link itself, whose length cannot exceed the guard).
+pub fn unclassified_size_over_guard(path: &Path) -> Option<u64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    (meta.len() > MAX_DOCUMENT_BYTES).then_some(meta.len())
+}
+
 /// FNV-1a (64-bit) over raw bytes. Inline (no dependency) and deterministic
 /// across runs (unlike `DefaultHasher`, whose keys are random per process).
 pub fn fnv1a_hex(bytes: &[u8]) -> String {
@@ -595,6 +608,208 @@ mod tests {
                 .any(|d| d.id == "DOC010" && d.path.contains("target")),
             "pruned dirs must not emit DOC010: {:?}",
             result2.diagnostics
+        );
+    }
+
+    // Lane A: a present-but-unclassified PNG must not emit DOC006. The
+    // file stays listed (rel + path) for DOC010/DOC401-size purposes,
+    // but its bytes are never read or parsed.
+    #[test]
+    fn unclassified_png_emits_no_doc006() {
+        let dir = tempfile::tempdir().unwrap();
+        let contract = spec_contract();
+        write_bytes(dir.path(), "docs/real.md", b"# Real\n");
+        // Minimal PNG: signature + IHDR chunk always contain NUL bytes,
+        // which the old read-everything path reported as DOC006.
+        let png: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xde,
+        ];
+        write_bytes(dir.path(), "assets/logo.png", png);
+        let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.path == "assets/logo.png"),
+            "unclassified PNG must be silent, got: {:?}",
+            result.diagnostics
+        );
+        let listed = result
+            .documents
+            .iter()
+            .find(|d| d.rel == "assets/logo.png")
+            .expect("unclassified file must stay listed");
+        assert_eq!(listed.document_type, None);
+        assert!(
+            listed.parsed.sections.is_empty() && listed.parsed.links.is_empty(),
+            "unclassified listing must carry no parsed content"
+        );
+    }
+
+    // Lane A: a small binary blob must not produce a parse error (no
+    // DOC006) and is under budget so no DOC401 either: fully silent.
+    #[test]
+    fn small_unclassified_binary_blob_is_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let contract = spec_contract();
+        write_bytes(dir.path(), "docs/real.md", b"# Real\n");
+        write_bytes(
+            dir.path(),
+            "assets/blob.bin",
+            b"\x00\x01\x02\xff\xfe\x00binary",
+        );
+        let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        assert!(
+            result.diagnostics.is_empty(),
+            "binary blob must be silent, got: {:?}",
+            result.diagnostics
+        );
+    }
+
+    // Lane A: a huge unclassified blob is DOC401 via the metadata-only
+    // size check, without any content read. The file is made unreadable
+    // (unix) so any content probe would surface as DOC006 instead: the
+    // absence of DOC006 proves no read was attempted (on unix), while
+    // the DOC401 itself proves the metadata guard fired.
+    #[test]
+    fn huge_unclassified_blob_is_doc401_without_content_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let contract = spec_contract();
+        write_bytes(dir.path(), "docs/real.md", b"# Real\n");
+        let path = dir.path().join("assets/big.bin");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            // Sparse: instant, no 3 MiB of dirty pages.
+            let f = std::fs::File::create(&path).unwrap();
+            f.set_len(MAX_DOCUMENT_BYTES + 1024).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        assert_eq!(
+            unclassified_size_over_guard(&path),
+            Some(MAX_DOCUMENT_BYTES + 1024)
+        );
+        let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.id == "DOC401" && d.path == "assets/big.bin"),
+            "expected DOC401, got: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.id == "DOC006" && d.path == "assets/big.bin"),
+            "no content probe may run (would be DOC006), got: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            !result.documents.iter().any(|d| d.rel == "assets/big.bin"),
+            "over-guard file must not be listed as a document"
+        );
+    }
+
+    // Lane A: an unclassified .md holding binary garbage still reports
+    // DOC010 (rel-based, no content read) and never DOC006.
+    #[test]
+    fn unclassified_md_with_binary_bytes_still_doc010_no_doc006() {
+        let dir = tempfile::tempdir().unwrap();
+        let contract: Contract = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "documentTypes": [{"name": "adr", "paths": ["docs/adr/*.md"]}]
+        }))
+        .unwrap();
+        write_bytes(dir.path(), "docs/stray.md", b"# T\x00\xff\xfe\n");
+        let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        assert!(
+            result.diagnostics.iter().any(|d| d.id == "DOC010"
+                && d.path == "docs/stray.md"
+                && d.severity == Severity::Error),
+            "DOC010 must fire from the file list, got: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.id == "DOC006" && d.path == "docs/stray.md"),
+            "unclassified bytes must never be probed, got: {:?}",
+            result.diagnostics
+        );
+    }
+
+    // Lane A: invalid UTF-8 in a CLASSIFIED document is still an explicit
+    // deterministic DOC006 error (fail-closed, never a silent pass).
+    #[test]
+    fn invalid_utf8_classified_doc_still_doc006() {
+        let dir = tempfile::tempdir().unwrap();
+        let contract = spec_contract();
+        write_bytes(dir.path(), "docs/bad.md", b"# T\xff\xfe\n");
+        let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.id == "DOC006" && d.path == "docs/bad.md"),
+            "classified invalid UTF-8 must stay DOC006, got: {:?}",
+            result.diagnostics
+        );
+    }
+
+    // Lane A: explicit classification is never excluded by extension
+    // alone. An odd-extension file covered by a documentType is fully
+    // read and checked (content rules still run on it).
+    #[test]
+    fn explicitly_classified_odd_extension_still_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let contract: Contract = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "documentTypes": [{
+                "name": "blob",
+                "paths": ["assets/*.bin"],
+                "requiredSections": ["Overview"],
+            }]
+        }))
+        .unwrap();
+        write_bytes(
+            dir.path(),
+            "assets/data.bin",
+            b"# Title\n\nbody without the section\n",
+        );
+        let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        let listed = result
+            .documents
+            .iter()
+            .find(|d| d.rel == "assets/data.bin")
+            .expect("classified odd-extension file must be parsed");
+        assert_eq!(listed.document_type.as_deref(), Some("blob"));
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.id == "DOC002" && d.path == "assets/data.bin"),
+            "content checks must run on classified odd extensions, got: {:?}",
+            result.diagnostics
+        );
+        // And unreadable bytes in a classified odd-extension file stay DOC006.
+        let dir = tempfile::tempdir().unwrap();
+        write_bytes(dir.path(), "assets/data.bin", b"\x00\x01\xff\xfe\n");
+        let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.id == "DOC006" && d.path == "assets/data.bin"),
+            "classified binary bytes must stay DOC006, got: {:?}",
+            result.diagnostics
         );
     }
 }

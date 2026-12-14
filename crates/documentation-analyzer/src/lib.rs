@@ -124,6 +124,39 @@ pub fn analyze(
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
     for f in &files {
+        // Lane A: content is only read for classified documents.
+        // Unclassified files are listed (rel + path) but never opened,
+        // so binaries, images, and other non-documents cannot emit
+        // DOC006 noise. A metadata-only size check preserves DOC401 for
+        // huge unclassified blobs, and the content-free listing keeps
+        // DOC010 working in the rules pass (which keys off rel only).
+        if f.document_type.is_none() {
+            if let Some(size) = discovery::unclassified_size_over_guard(&f.path) {
+                diagnostics.push(Diagnostic {
+                    id: "DOC401".to_string(),
+                    severity: Severity::Error,
+                    message: "document exceeds 2 MiB size guard".to_string(),
+                    document_type: f.document_type.clone(),
+                    path: f.rel.clone(),
+                    line: None,
+                    column: None,
+                    contract_ref: None,
+                    expected: Some("<= 2097152 bytes".to_string()),
+                    actual: Some(format!("{size} bytes")),
+                    remediation: Some(
+                        "Split the document or request an explicit exception.".to_string(),
+                    ),
+                });
+                continue;
+            }
+            documents.push(AnalyzedDocument {
+                path: f.path.clone(),
+                rel: f.rel.clone(),
+                document_type: None,
+                parsed: markdown::parse_markdown(""),
+            });
+            continue;
+        }
         // Bounded read: symlink refusal, metadata size pre-check, capped
         // read, binary (NUL) probe, then UTF-8 validation. Every
         // unanalyzable case is an explicit deterministic error below.
