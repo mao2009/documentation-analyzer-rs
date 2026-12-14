@@ -23,6 +23,10 @@ pub struct ParsedMarkdown {
     pub duplicate_keys: Vec<String>,
     pub sections: Vec<Section>,
     pub links: Vec<DocLink>,
+    /// Image destinations (`![alt](target)`), kept separate from `links`
+    /// so traceability can report them with image-specific wording.
+    /// Code-block exclusion applies exactly as for links.
+    pub images: Vec<DocLink>,
     pub code_spans: Vec<String>,
 }
 
@@ -238,6 +242,7 @@ pub fn parse_markdown(text: &str) -> ParsedMarkdown {
     // 1-based line numbers in the body.
     let mut sections: Vec<Section> = Vec::new();
     let mut links: Vec<DocLink> = Vec::new();
+    let mut images: Vec<DocLink> = Vec::new();
     let mut code_spans: Vec<String> = Vec::new();
     let mut current_title: Option<String> = None;
     let mut current_level: u8 = 0;
@@ -330,6 +335,17 @@ pub fn parse_markdown(text: &str) -> ParsedMarkdown {
                     });
                 }
             }
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                // Images are references too, but live in their own vec so
+                // traceability can word DOC009 diagnostics accordingly.
+                // Code-block exclusion applies exactly as for links.
+                if !in_code_block {
+                    images.push(DocLink {
+                        target: dest_url.to_string(),
+                        line: line_of(range.start, body),
+                    });
+                }
+            }
             Event::Text(t) => {
                 if in_heading {
                     heading_text.push_str(&t);
@@ -382,6 +398,7 @@ pub fn parse_markdown(text: &str) -> ParsedMarkdown {
         duplicate_keys,
         sections,
         links,
+        images,
         code_spans,
     }
 }
@@ -520,5 +537,43 @@ mod tests {
         let parsed_used = parse_markdown(md_used);
         assert_eq!(parsed_used.links.len(), 1);
         assert_eq!(parsed_used.links[0].target, "/url");
+    }
+
+    #[test]
+    fn images_are_captured_as_links() {
+        // Image destinations land in their own vec (DOC009 existence
+        // applies to them via trace.rs): inline and external alike.
+        let md = "# Doc\n\n![logo](assets/logo.png)\n\n![remote](https://example.com/a.png)\n";
+        let parsed = parse_markdown(md);
+        assert!(
+            parsed.links.is_empty(),
+            "images must not reuse the links vec"
+        );
+        let targets: Vec<_> = parsed.images.iter().map(|l| l.target.as_str()).collect();
+        assert_eq!(targets, ["assets/logo.png", "https://example.com/a.png"]);
+    }
+
+    #[test]
+    fn reference_style_images_are_captured() {
+        let md = "# Doc\n\n![logo][ref]\n\n[ref]: assets/logo.png\n";
+        let parsed = parse_markdown(md);
+        assert!(
+            parsed.links.is_empty(),
+            "images must not reuse the links vec"
+        );
+        assert_eq!(parsed.images.len(), 1);
+        assert_eq!(parsed.images[0].target, "assets/logo.png");
+    }
+
+    #[test]
+    fn images_in_code_blocks_are_ignored() {
+        // Code-block exclusion applies to images exactly as to links.
+        let md = "# Doc\n\n```md\n![fake](missing.png)\n```\n";
+        let parsed = parse_markdown(md);
+        assert!(parsed.images.is_empty());
+
+        // Unclosed fences swallow images exactly like links.
+        let unclosed = "# Doc\n\n```md\n![fake](missing.png)\n";
+        assert!(parse_markdown(unclosed).images.is_empty());
     }
 }
