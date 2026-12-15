@@ -62,6 +62,12 @@ shallow cloneでは履歴欠落がfail-closedのDOC102エラーになる。
 強制・計画の区分は英語READMEの Diagnostics 表を参照（DOC001/DOC005/DOC204は将来予約、DOC301は部分的）。
 `documentation-analyzer explain <ID>` で各IDの説明を表示できる。
 
+## スポンサー
+
+本プロジェクトが役に立つと感じた場合、[GitHub Sponsors](https://github.com/sponsors/mao2009) から任意でメンテナンスを支援できます。
+
+支援は完全に任意であり、ライセンス（MIT）の変更、有償機能や支援者限定機能の提供、サポートの SLA や対応保証を伴うものではありません。
+
 ## ライセンス
 
 MIT。[`LICENSE`](LICENSE) を参照。

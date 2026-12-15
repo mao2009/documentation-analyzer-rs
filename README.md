@@ -155,6 +155,12 @@ means worktree == base, not candidate == trusted. Always derive
 classification means a new type can re-route files or swallow DOC010.
 Contract changes (including additions) require Owner approval.
 
+## Sponsoring
+
+If you find this project useful, you can optionally support its maintenance via [GitHub Sponsors](https://github.com/sponsors/mao2009).
+
+Sponsoring is entirely optional and changes nothing about the license (MIT), the feature set, or support: there are no paid features, no sponsor-only functionality, and no SLA or guaranteed response times.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
