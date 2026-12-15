@@ -79,8 +79,9 @@ pub fn read_document_text(path: &Path) -> DocumentReadOutcome {
             // directory) via this metadata gate, BEFORE any open.
             // Opening a FIFO for reading blocks forever; the type check
             // runs first so such paths fail closed here and never block.
-            // Metadata failure itself stays fail-closed: the fallthrough
-            // below re-reports the concrete I/O error, never a skip.
+            // Metadata failure itself fails closed immediately (R11-a):
+            // falling through to open() would let a path whose metadata
+            // vanished attempt a blocking open.
             if !m.file_type().is_file() {
                 return DocumentReadOutcome::Io("refused to read non-regular file".to_string());
             }
@@ -91,9 +92,11 @@ pub fn read_document_text(path: &Path) -> DocumentReadOutcome {
             }
             Some(m.len())
         }
-        // Metadata raced or is unreadable: fall through to the capped open
-        // below, which re-reports the concrete I/O error.
-        Err(_) => None,
+        // Metadata failure is fail-closed immediately (R11-a): falling
+        // through to open() would let a path whose metadata vanished
+        // attempt a blocking open (e.g. a FIFO swapped in between the
+        // calls). The concrete I/O error is returned, never a skip.
+        Err(e) => return DocumentReadOutcome::Io(e.to_string()),
     };
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
@@ -1006,6 +1009,18 @@ mod tests {
                 );
             }
             other => panic!("FIFO must be refused without opening, got {other:?}"),
+        }
+    }
+
+    // R11-a: metadata failure returns Io immediately instead of
+    // falling through to open(). A missing path can never block or be
+    // misread; the concrete OS error is preserved.
+    #[test]
+    fn missing_path_fails_closed_without_open() {
+        let dir = tempfile::tempdir().unwrap();
+        match read_document_text(&dir.path().join("no-such-file.md")) {
+            DocumentReadOutcome::Io(_) => {}
+            other => panic!("missing file must be Io, got {other:?}"),
         }
     }
 
