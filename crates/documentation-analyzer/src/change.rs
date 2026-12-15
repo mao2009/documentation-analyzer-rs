@@ -76,7 +76,8 @@ fn check_inner(
     diagnostics: &mut Vec<Diagnostic>,
     content_ctx: Option<(&Path, &str)>,
 ) {
-    // DOC108: a deleted file that matches a documentType paths pattern.
+    // DOC108: a deleted file that classifies into a documentType under the
+    // real discovery classifier (paths + exclude + first-match-wins, R8).
     // Under `git diff --no-renames` a rename surfaces as an Added +
     // Deleted pair, so the delete side still fires DOC108 here while the
     // added side can satisfy obligations below.
@@ -84,24 +85,28 @@ fn check_inner(
         if c.status != ChangeStatus::Deleted {
             continue;
         }
-        if let Some(dt) = contract
-            .document_types
-            .iter()
-            .find(|dt| matches(&dt.paths, &c.path))
-        {
-            diagnostics.push(Diagnostic {
-                id: "DOC108".to_string(),
-                severity: Severity::Error,
-                message: format!("document '{}' of type '{}' was deleted", c.path, dt.name),
-                document_type: Some(dt.name.clone()),
-                path: c.path.clone(),
-                line: None,
-                column: None,
-                contract_ref: Some(format!("documentTypes[{}]", dt.name)),
-                expected: Some("document preserved".to_string()),
-                actual: Some("document deleted".to_string()),
-                remediation: Some("Restore the document or obtain Owner approval.".to_string()),
-            });
+        // Same evaluation discovery uses: a deleted path that is excluded
+        // or shadowed into another type is not a deletion of that type.
+        // A classification error (only possible with an unvalidated
+        // contract carrying a bad glob) yields None here; via analyze()
+        // that case is unreachable because discovery hard-errors first.
+        let classified = crate::discovery::classify(&c.path, contract).unwrap_or(None);
+        if let Some(name) = classified {
+            if let Some(dt) = contract.document_type(&name) {
+                diagnostics.push(Diagnostic {
+                    id: "DOC108".to_string(),
+                    severity: Severity::Error,
+                    message: format!("document '{}' of type '{}' was deleted", c.path, dt.name),
+                    document_type: Some(dt.name.clone()),
+                    path: c.path.clone(),
+                    line: None,
+                    column: None,
+                    contract_ref: Some(format!("documentTypes[{}]", dt.name)),
+                    expected: Some("document preserved".to_string()),
+                    actual: Some("document deleted".to_string()),
+                    remediation: Some("Restore the document or obtain Owner approval.".to_string()),
+                });
+            }
         }
     }
 
@@ -228,10 +233,14 @@ fn check_inner(
     }
 }
 
+/// R8: obligation satisfaction uses discovery's real classifier (paths +
+/// exclude + first-match-wins order), not a paths-only approximation. A
+/// path satisfies a documentType obligation only when it classifies into
+/// exactly that type. Classification errors (unvalidated bad globs,
+/// unreachable via analyze()) fail closed toward "does not satisfy" so
+/// the DOC101 obligation still fires.
 fn matches_doc_type(contract: &Contract, doc_type: &str, path: &str) -> bool {
-    contract
-        .document_type(doc_type)
-        .is_some_and(|dt| matches(&dt.paths, path))
+    crate::discovery::classify(path, contract).is_ok_and(|t| t.as_deref() == Some(doc_type))
 }
 
 fn change_kind_ok(required: &str, status: ChangeStatus) -> bool {
@@ -670,6 +679,183 @@ mod tests {
         assert!(
             diags.iter().any(|d| d.id == "DOC101"),
             "untracked src trigger without doc must fire DOC101, got: {diags:?}"
+        );
+    }
+
+    // R8: obligation satisfaction must use the REAL classifier (paths +
+    // exclude + first-match-wins), exactly like discovery. An update to a
+    // file excluded from the required type must NOT satisfy the obligation.
+    fn contract_with_exclude() -> Contract {
+        serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "documentTypes": [{
+                "name": "guide",
+                "paths": ["docs/*.md"],
+                "exclude": ["docs/draft-*.md"]
+            }],
+            "changeRequirements": [{
+                "id": "cr-src",
+                "when": {"paths": ["src/*.rs"]},
+                "require": {"documentType": "guide", "change": "added-or-modified"}
+            }]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn r8_excluded_file_update_does_not_satisfy() {
+        let contract = contract_with_exclude();
+        let changes = vec![
+            FileChange {
+                path: "src/app.rs".to_string(),
+                status: ChangeStatus::Modified,
+            },
+            FileChange {
+                path: "docs/draft-x.md".to_string(),
+                status: ChangeStatus::Modified,
+            },
+        ];
+        let mut diags = Vec::new();
+        check_change_requirements(&contract, &changes, &mut diags);
+        assert!(
+            diags.iter().any(|d| d.id == "DOC101"),
+            "excluded file must not satisfy the guide obligation, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn r8_excluded_file_delete_emits_no_doc108() {
+        // DOC108 uses the same real classification: deleting an excluded
+        // file is not deleting a classified document.
+        let contract = contract_with_exclude();
+        let changes = vec![FileChange {
+            path: "docs/draft-x.md".to_string(),
+            status: ChangeStatus::Deleted,
+        }];
+        let mut diags = Vec::new();
+        check_change_requirements(&contract, &changes, &mut diags);
+        assert!(
+            diags.iter().all(|d| d.id != "DOC108"),
+            "excluded file deletion must not fire DOC108, got: {diags:?}"
+        );
+    }
+
+    // R8: first-match-wins. docs/guide-x.md is shadowed by the earlier
+    // "note" type, so it classifies as "note" and must NOT satisfy a
+    // "guide" obligation (nor fire DOC108 as a guide).
+    fn contract_with_overlap() -> Contract {
+        serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "documentTypes": [
+                {"name": "note", "paths": ["docs/*.md"]},
+                {"name": "guide", "paths": ["docs/guide-*.md"]}
+            ],
+            "changeRequirements": [{
+                "id": "cr-src",
+                "when": {"paths": ["src/*.rs"]},
+                "require": {"documentType": "guide", "change": "added-or-modified"}
+            }]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn r8_shadowed_type_does_not_satisfy() {
+        let contract = contract_with_overlap();
+        let changes = vec![
+            FileChange {
+                path: "src/app.rs".to_string(),
+                status: ChangeStatus::Modified,
+            },
+            FileChange {
+                path: "docs/guide-x.md".to_string(),
+                status: ChangeStatus::Added,
+            },
+        ];
+        let mut diags = Vec::new();
+        check_change_requirements(&contract, &changes, &mut diags);
+        assert!(
+            diags.iter().any(|d| d.id == "DOC101"),
+            "shadowed type must not satisfy the guide obligation, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn r8_shadowed_type_delete_emits_no_doc108_as_guide() {
+        let contract = contract_with_overlap();
+        let changes = vec![FileChange {
+            path: "docs/guide-x.md".to_string(),
+            status: ChangeStatus::Deleted,
+        }];
+        let mut diags = Vec::new();
+        check_change_requirements(&contract, &changes, &mut diags);
+        // The file classifies as "note", so DOC108 (if any) must name
+        // "note", never the shadowed "guide".
+        assert!(
+            diags
+                .iter()
+                .all(|d| d.id != "DOC108" || d.document_type.as_deref() == Some("note")),
+            "DOC108 must use real classification, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn r8_correct_file_still_satisfies() {
+        // A file that genuinely classifies into the required type keeps
+        // satisfying the obligation (no DOC101).
+        let contract = contract_with_exclude();
+        let changes = vec![
+            FileChange {
+                path: "src/app.rs".to_string(),
+                status: ChangeStatus::Modified,
+            },
+            FileChange {
+                path: "docs/guide.md".to_string(),
+                status: ChangeStatus::Modified,
+            },
+        ];
+        let mut diags = Vec::new();
+        check_change_requirements(&contract, &changes, &mut diags);
+        assert!(
+            diags.is_empty(),
+            "genuinely classified file must satisfy, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn r8_require_paths_obligations_unchanged() {
+        // Pure path requirements (no documentType) keep the legacy
+        // paths-only matching: docs/draft-x.md still satisfies
+        // require.paths ["docs/*.md"].
+        let contract: Contract = serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "documentTypes": [{
+                "name": "guide",
+                "paths": ["docs/*.md"],
+                "exclude": ["docs/draft-*.md"]
+            }],
+            "changeRequirements": [{
+                "id": "cr-src",
+                "when": {"paths": ["src/*.rs"]},
+                "require": {"paths": ["docs/*.md"], "change": "added-or-modified"}
+            }]
+        }))
+        .unwrap();
+        let changes = vec![
+            FileChange {
+                path: "src/app.rs".to_string(),
+                status: ChangeStatus::Modified,
+            },
+            FileChange {
+                path: "docs/draft-x.md".to_string(),
+                status: ChangeStatus::Modified,
+            },
+        ];
+        let mut diags = Vec::new();
+        check_change_requirements(&contract, &changes, &mut diags);
+        assert!(
+            diags.is_empty(),
+            "require.paths matching is unchanged, got: {diags:?}"
         );
     }
 }
