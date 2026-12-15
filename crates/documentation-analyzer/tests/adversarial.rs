@@ -63,12 +63,19 @@ fn symlink_escape_is_never_followed() {
     .unwrap();
     let result =
         documentation_analyzer::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+    // R9 fail-closed: the in-scope symlink is diagnosed (DOC006 refusal
+    // with symlink wording) -- never followed, never parsed as a
+    // document, and never a silent pass.
+    assert!(!result.documents.iter().any(|d| d.rel.contains("evil")));
     assert!(
-        is_pass(&result.diagnostics, false),
-        "{:?}",
+        result.diagnostics.iter().any(|d| d.id == "DOC006"
+            && d.severity == documentation_analyzer::Severity::Error
+            && d.path == "docs/adr/evil.md"
+            && d.message.contains("refused to follow symlink")),
+        "expected fail-closed DOC006, got: {:?}",
         result.diagnostics
     );
-    assert!(!result.documents.iter().any(|d| d.rel.contains("evil")));
+    assert!(!is_pass(&result.diagnostics, false));
 }
 
 #[test]

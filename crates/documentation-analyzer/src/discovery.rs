@@ -1,11 +1,25 @@
 //! File discovery: glob-based classification with safety guards.
 //!
-//! - Symlinks are never followed (both root and entries).
+//! - Symlinks are never followed (neither root nor entries).
+//! - A symlink whose rel path classifies into a documentType is returned
+//!   as a classified entry (never followed): the read path
+//!   ([`read_document_text`]) refuses symlinks, so analysis fails closed
+//!   with DOC006 ("refused to follow symlink" wording). DOC006 rather
+//!   than DOC010 because no new diagnostic ID is allowed and the existing
+//!   refusal already carries symlink wording; DOC010 stays reserved for
+//!   real unclassified documents. Symlinks outside every documentType
+//!   keep the historical skip behavior (out of scope, avoids noise).
 //! - Absolute patterns, `..`, and escapes outside `root` are rejected.
 //! - Classification is first-match-wins over `documentTypes` order.
 //! - Non-UTF-8 paths are disambiguated deterministically (FNV-1a suffix).
 //! - Path separators are only normalized on Windows; on Unix a backslash
 //!   is a valid filename byte and is preserved.
+//!
+//! Known limits: Windows directory junctions/reparse points may not
+//! report as symlinks (platform `std` behavior) and are then handled as
+//! plain entries; TOCTOU swaps between discovery and reading (a file
+//! replaced by a symlink mid-run) still fail closed because the read
+//! path re-checks `symlink_metadata` at open time.
 
 use std::path::{Path, PathBuf};
 
@@ -171,9 +185,12 @@ pub fn display_rel(rel: &Path) -> String {
 }
 
 pub fn discover_files(root: &Path, contract: &Contract) -> anyhow::Result<Vec<DiscoveredFile>> {
-    // A symlinked root is never followed: it classifies nothing.
+    // A symlinked root is never followed: fail closed with an error
+    // (surfaces as a process error, exit 2) instead of reporting an
+    // empty tree as clean. There is no diagnostics channel here by
+    // design; discovery errors abort analysis like unsafe patterns do.
     if std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Ok(Vec::new());
+        return Err(DiscoveryError::Walk("refused to follow symlinked root".to_string()).into());
     }
     let mut out = Vec::new();
     // Never descend into .git / target. filter_entry is chained directly
@@ -188,12 +205,35 @@ pub fn discover_files(root: &Path, contract: &Contract) -> anyhow::Result<Vec<Di
         });
     for entry in walker {
         let entry = entry.map_err(|e| DiscoveryError::Walk(e.to_string()))?;
-        if !entry.file_type().is_file() {
+        // R9: symlinks are never followed, and never silently dropped
+        // when in scope. walkdir (follow_links(false)) yields symlinks
+        // themselves -- including dangling links, for which
+        // symlink_metadata works fine -- so classify the rel path exactly
+        // like a regular file: an in-scope symlink is returned as a
+        // classified entry and the read path fails closed on it (DOC006
+        // "refused to follow symlink"); an out-of-scope symlink keeps
+        // the historical skip. This also covers a symlinked parent dir
+        // hiding classified docs: the symlink itself is what discovery
+        // encounters, and it is diagnosed iff its own rel classifies.
+        if entry.file_type().is_symlink() {
+            let rel_path = entry
+                .path()
+                .strip_prefix(root)
+                .map_err(|e| DiscoveryError::Walk(e.to_string()))?;
+            let rel = display_rel(rel_path);
+            if rel.is_empty() {
+                continue;
+            }
+            if let Some(doc_type) = classify(&rel, contract)? {
+                out.push(DiscoveredFile {
+                    path: entry.path().to_path_buf(),
+                    rel,
+                    document_type: Some(doc_type),
+                });
+            }
             continue;
         }
-        // Skip symlinks entirely (never follow or classify them), including
-        // dangling links (which never report as plain files here).
-        if entry.file_type().is_symlink() {
+        if !entry.file_type().is_file() {
             continue;
         }
         let rel_path = entry
@@ -235,7 +275,11 @@ fn matches_any(patterns: &[String], rel: &str) -> anyhow::Result<bool> {
     Ok(false)
 }
 
-fn classify(rel: &str, contract: &Contract) -> anyhow::Result<Option<String>> {
+/// Real classification shared with change-obligation checks (R8):
+/// first-match-wins over `documentTypes` order, honoring each type's
+/// `exclude`. `pub(crate)` so `change.rs` reuses this exact evaluation
+/// instead of a paths-only approximation that ignores exclude/order.
+pub(crate) fn classify(rel: &str, contract: &Contract) -> anyhow::Result<Option<String>> {
     for dt in &contract.document_types {
         if matches_any(&dt.paths, rel)? && !matches_any(&dt.exclude, rel)? {
             return Ok(Some(dt.name.clone()));
@@ -459,10 +503,14 @@ mod tests {
         }
     }
 
-    // H5(f): symlinks are never followed or classified.
+    // R9: an in-scope symlink (rel classifies into a documentType) is
+    // returned as a classified entry, never followed. The read path
+    // refuses symlinks, so analyze() fails closed with DOC006 carrying
+    // "refused to follow symlink" wording (DOC006, not DOC010: no new
+    // IDs are allowed and DOC010 stays for real unclassified docs).
     #[cfg(unix)]
     #[test]
-    fn symlink_file_is_skipped() {
+    fn symlink_at_classified_path_fails_closed() {
         use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
         write_bytes(dir.path(), "docs/real.md", b"# Real\n");
@@ -470,10 +518,52 @@ mod tests {
         let contract = spec_contract();
         let files = discover_files(dir.path(), &contract).unwrap();
         assert!(files.iter().any(|f| f.rel == "docs/real.md"));
-        assert!(!files.iter().any(|f| f.rel.contains("evil")));
-        // analyze() is also fail-closed: no crash, no evil document.
+        let evil = files
+            .iter()
+            .find(|f| f.rel == "docs/evil.md")
+            .expect("in-scope symlink must be returned as an entry");
+        assert_eq!(
+            evil.document_type.as_deref(),
+            Some("spec"),
+            "in-scope symlink classifies like the path it sits at"
+        );
+        // End-to-end: never followed, never parsed; DOC006 error instead.
         let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
         assert!(!result.documents.iter().any(|d| d.rel.contains("evil")));
+        let diag = result
+            .diagnostics
+            .iter()
+            .find(|d| d.id == "DOC006" && d.path == "docs/evil.md")
+            .expect("expected DOC006 for classified symlink");
+        assert_eq!(diag.severity, Severity::Error);
+        assert!(
+            diag.message.contains("refused to follow symlink"),
+            "symlink wording required, got: {}",
+            diag.message
+        );
+    }
+
+    // R9: an out-of-scope symlink (rel matches no documentType) keeps the
+    // historical skip: silent, never followed, never diagnosed.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_out_of_scope_stays_skipped() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        write_bytes(dir.path(), "docs/real.md", b"# Real\n");
+        std::fs::create_dir_all(dir.path().join("assets")).unwrap();
+        symlink("/etc/hostname", dir.path().join("assets/evil.bin")).unwrap();
+        let contract = spec_contract();
+        let files = discover_files(dir.path(), &contract).unwrap();
+        assert!(files.iter().any(|f| f.rel == "docs/real.md"));
+        assert!(!files.iter().any(|f| f.rel.contains("evil")));
+        let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        assert!(!result.documents.iter().any(|d| d.rel.contains("evil")));
+        assert!(
+            !result.diagnostics.iter().any(|d| d.path.contains("evil")),
+            "out-of-scope symlinks stay silent, got: {:?}",
+            result.diagnostics
+        );
     }
 
     #[cfg(unix)]
@@ -488,11 +578,24 @@ mod tests {
         let contract = spec_contract();
         let files = discover_files(dir.path(), &contract).unwrap();
         assert!(!files.iter().any(|f| f.rel.contains("secret")));
+        // Out-of-scope dir symlink: analyze stays silent too.
+        let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.path.contains("linkdir")),
+            "out-of-scope dir symlink stays silent, got: {:?}",
+            result.diagnostics
+        );
     }
 
     #[cfg(unix)]
     #[test]
-    fn symlink_root_classifies_nothing() {
+    fn symlink_root_fails_closed() {
+        // R9: a symlinked root is never read as an empty (clean) tree.
+        // discover_files returns Err, which analyze() propagates (process
+        // error, exit 2) instead of Ok with zero documents.
         use std::os::unix::fs::symlink;
         let target = tempfile::tempdir().unwrap();
         write_bytes(target.path(), "docs/real.md", b"# Real\n");
@@ -500,13 +603,24 @@ mod tests {
         let root_link = holder.path().join("rootlink");
         symlink(target.path(), &root_link).unwrap();
         let contract = spec_contract();
-        let files = discover_files(&root_link, &contract).unwrap();
-        assert!(files.is_empty(), "symlinked root must yield no files");
+        let err = discover_files(&root_link, &contract).unwrap_err();
+        assert!(
+            err.to_string().contains("symlinked root"),
+            "expected symlinked-root refusal, got: {err}"
+        );
+        assert!(
+            crate::analyze(&root_link, &contract, &AnalyzeOptions::default()).is_err(),
+            "analyze() on a symlinked root must fail, never Ok-empty"
+        );
     }
 
+    // R9: dangling links are handled: walkdir still yields them and
+    // symlink_metadata works on dangling links, so an in-scope dangling
+    // symlink is a classified entry that fails closed (DOC006) instead
+    // of vanishing silently; an out-of-scope one stays skipped.
     #[cfg(unix)]
     #[test]
-    fn dangling_symlink_is_skipped() {
+    fn dangling_symlink_at_classified_path_fails_closed() {
         use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
         write_bytes(dir.path(), "docs/real.md", b"# Real\n");
@@ -515,17 +629,36 @@ mod tests {
             dir.path().join("docs/dangling.md"),
         )
         .unwrap();
+        std::fs::create_dir_all(dir.path().join("assets")).unwrap();
+        symlink(
+            dir.path().join("assets/no-such-target.bin"),
+            dir.path().join("assets/dangling.bin"),
+        )
+        .unwrap();
         let contract = spec_contract();
         let files = discover_files(dir.path(), &contract).unwrap();
-        assert!(!files.iter().any(|f| f.rel.contains("dangling")));
+        let dangling = files
+            .iter()
+            .find(|f| f.rel == "docs/dangling.md")
+            .expect("in-scope dangling symlink must be returned as an entry");
+        assert_eq!(dangling.document_type.as_deref(), Some("spec"));
+        assert!(!files.iter().any(|f| f.rel.contains("assets/dangling")));
         let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
         assert!(!result.documents.iter().any(|d| d.rel.contains("dangling")));
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.id == "DOC006" && d.path == "docs/dangling.md"),
+            "in-scope dangling symlink must be DOC006, got: {:?}",
+            result.diagnostics
+        );
         assert!(
             !result
                 .diagnostics
                 .iter()
-                .any(|d| d.path.contains("dangling")),
-            "dangling links are skipped, never errors: {:?}",
+                .any(|d| d.path.contains("assets/dangling")),
+            "out-of-scope dangling links stay silent, got: {:?}",
             result.diagnostics
         );
     }
