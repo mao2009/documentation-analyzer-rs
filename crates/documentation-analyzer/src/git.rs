@@ -70,17 +70,27 @@ pub(crate) fn reject_flag_like(value: &str) -> Result<(), GitError> {
 /// whitespace comparisons use the same snapshot the diff was computed
 /// against. Returns `None` when unreadable so callers can fail soft
 /// (e.g. new files have no base blob).
+///
+/// R7-b: a metadata-only size pre-check (`git cat-file -s
+/// <base-sha>:<path>` against `discovery::MAX_DOCUMENT_BYTES`) runs
+/// before the fetch on the SAME `<sha>:<path>` spec, so an over-cap blob
+/// is skipped (returns `None`, fail-closed DOC102 downstream) without
+/// ever buffering its bytes. Identity is preserved: both commands name
+/// the identical pinned spec; only the buffering is skipped.
 pub fn show_blob(root: &Path, base: &str, path: &str) -> Option<String> {
     reject_flag_like(base).ok()?;
     reject_flag_like(path).ok()?;
     // Pin to SHA: `resolve_base` runs `rev-parse --verify <base>^{commit}`.
     // A bare SHA resolves to itself, so callers that already pass a pinned
-    // SHA pay one extra rev-parse but stay on the identical snapshot.
+    // SHA pays one extra rev-parse but stay on the identical snapshot.
     let base_sha = resolve_base(root, base).ok()?;
     if base_sha.is_empty() {
         return None;
     }
     let spec = format!("{base_sha}:{path}");
+    if blob_size_over_guard(root, &spec) {
+        return None;
+    }
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -95,6 +105,38 @@ pub fn show_blob(root: &Path, base: &str, path: &str) -> Option<String> {
         return None;
     }
     String::from_utf8(output.stdout).ok()
+}
+
+/// Metadata-only size gate for [`show_blob`]: `git cat-file -s <spec>`
+/// (argument vector, no shell) reports the blob size without materializing
+/// any content. Returns true only when the size parses AND exceeds
+/// [`crate::discovery::MAX_DOCUMENT_BYTES`]; every other outcome
+/// (missing blob, unparsable output, spawn failure) returns false and
+/// the caller falls through to `git show`, which fails closed (`None`)
+/// on its own for those cases.
+fn blob_size_over_guard(root: &Path, spec: &str) -> bool {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .arg("-c")
+        .arg("core.quotepath=false")
+        .arg("--no-pager")
+        .arg("cat-file")
+        .arg("-s")
+        .arg(spec)
+        .output()
+        .ok();
+    let Some(output) = output else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    match text.trim().parse::<u64>() {
+        Ok(size) => size > crate::discovery::MAX_DOCUMENT_BYTES,
+        Err(_) => false,
+    }
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String, GitError> {
@@ -582,5 +624,51 @@ mod tests {
         let err = compute_changes(&root, Some("HEAD"), None).unwrap_err();
         let msg = format!("{err}");
         assert!(!msg.is_empty());
+    }
+
+    // R7-b RED: `git show` buffers the whole blob before the size cap.
+    // The pre-check (`git cat-file -s <sha>:<path>` vs
+    // MAX_DOCUMENT_BYTES) must skip the fetch when over cap, so
+    // show_blob returns None (fail-closed DOC102 downstream) without
+    // ever buffering the bytes. Pre-fix this returns Some(huge).
+    #[test]
+    fn show_blob_skips_fetch_when_over_cap() {
+        require_git();
+        let (_dir, root) = init_repo_with_commit().expect("test git repo setup must succeed");
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(root.join("docs/guide.md")).unwrap();
+            f.write_all(b"# Guide\n\nhello world").unwrap();
+            let pad = vec![b' '; 64 * 1024];
+            for _ in 0..33 {
+                f.write_all(&pad).unwrap();
+            }
+            f.write_all(b"\n").unwrap();
+        }
+        assert!(git_run(&root, &["add", "."]));
+        assert!(git_run(
+            &root,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@test",
+                "commit",
+                "-qm",
+                "oversize",
+            ],
+        ));
+        // Sanity: the committed blob really is over guard.
+        let size_out = git_stdout(&root, &["cat-file", "-s", "HEAD:docs/guide.md"])
+            .expect("cat-file -s must succeed");
+        let size: u64 = size_out.parse().expect("size must parse");
+        assert!(
+            size > crate::discovery::MAX_DOCUMENT_BYTES,
+            "fixture blob must exceed guard, got {size}"
+        );
+        assert!(
+            show_blob(&root, "HEAD", "docs/guide.md").is_none(),
+            "over-cap blob must be skipped, never buffered"
+        );
     }
 }

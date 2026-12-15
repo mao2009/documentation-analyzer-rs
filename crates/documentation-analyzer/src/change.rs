@@ -219,9 +219,56 @@ fn check_inner(
             // Whitespace-only evasion: the satisfying doc edit carries no
             // token change relative to base. The base revision is pinned
             // once so all fetches share one snapshot.
+            // Renamed note: `git::compute_changes` passes `--no-renames`
+            // and its parser rejects `R`/`C` statuses, so a rename
+            // surfaces as an Added + Deleted pair and `ChangeStatus::Renamed`
+            // never occurs via analyze(); no Renamed handling here by
+            // design (Deleted stays non-satisfying via `change_kind_ok`).
             if let Some((root, base)) = content_ctx {
                 let pinned =
                     crate::git::resolve_base(root, base).unwrap_or_else(|_| base.to_string());
+                // R7-a: an Added satisfying doc has no base blob to
+                // compare, but its worktree content must still prove
+                // readable through the SAME safe path (ancestry + symlink
+                // refusal, non-regular refusal, size cap, binary probe,
+                // UTF-8). Unreadable Added content emits fail-closed
+                // DOC102 (never a silent satisfy, never a whitespace
+                // claim); readable Added content satisfies silently.
+                for c in &satisfying {
+                    if c.status != ChangeStatus::Added {
+                        continue;
+                    }
+                    let head_outcome = match resolve_worktree_within_root(root, &c.path) {
+                        Ok(candidate) => crate::discovery::read_document_text(&candidate),
+                        Err(e) => DocumentReadOutcome::Io(e),
+                    };
+                    if matches!(head_outcome, DocumentReadOutcome::Text(_)) {
+                        continue;
+                    }
+                    let cause = format!(
+                        "worktree file unreadable: {}",
+                        unreadable_cause(&head_outcome)
+                    );
+                    diagnostics.push(Diagnostic {
+                        id: "DOC102".to_string(),
+                        severity: Severity::Error,
+                        message: format!(
+                            "documentation change cannot be verified: '{}' (requirement '{}'): {cause}",
+                            c.path, req.id
+                        ),
+                        document_type: req.require.document_type.clone(),
+                        path: c.path.clone(),
+                        line: None,
+                        column: None,
+                        contract_ref: Some(format!("changeRequirements[{}]", req.id)),
+                        expected: Some("substantive documentation update".to_string()),
+                        actual: Some(cause),
+                        remediation: Some(
+                            "Ensure the document is readable UTF-8 text within the size guard, then update its content."
+                                .to_string(),
+                        ),
+                    });
+                }
                 for c in &satisfying {
                     if c.status != ChangeStatus::Modified {
                         continue;
@@ -1193,5 +1240,91 @@ mod tests {
         let changes = ws_trigger_and_doc();
         let diags = ws_check(&root, &changes);
         assert_unverifiable(&diags, "docs/guide.md");
+    }
+
+    // R7-a RED matrix: Added satisfying docs must travel the SAME safe
+    // worktree read path as Modified (resolve_worktree_within_root +
+    // read_document_text). Pre-fix Added satisfies silently without any
+    // read, so every refusal case below stays silent (RED: no DOC102).
+    fn ws_added_trigger_and_doc() -> Vec<FileChange> {
+        vec![
+            FileChange {
+                path: "src/app.rs".to_string(),
+                status: ChangeStatus::Modified,
+            },
+            FileChange {
+                path: "docs/added.md".to_string(),
+                status: ChangeStatus::Added,
+            },
+        ]
+    }
+
+    #[test]
+    fn r7a_added_normal_satisfies_with_content() {
+        let (_dir, root) = init_ws_repo(b"# Guide\n\nhello world\n");
+        std::fs::write(root.join("docs/added.md"), "# Added\n\nreal content\n").unwrap();
+        let diags = ws_check(&root, &ws_added_trigger_and_doc());
+        assert!(
+            diags.is_empty(),
+            "readable Added doc must satisfy silently, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn r7a_added_binary_fails_closed() {
+        let (_dir, root) = init_ws_repo(b"# Guide\n\nhello world\n");
+        std::fs::write(
+            root.join("docs/added.md"),
+            b"# Added\x00\n\nneither text nor satisfying\n",
+        )
+        .unwrap();
+        let diags = ws_check(&root, &ws_added_trigger_and_doc());
+        assert_unverifiable(&diags, "docs/added.md");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r7a_added_symlink_fails_closed() {
+        use std::os::unix::fs::symlink;
+        let (_dir, root) = init_ws_repo(b"# Guide\n\nhello world\n");
+        std::fs::write(root.join("outside.md"), "smuggled outside content\n").unwrap();
+        symlink(root.join("outside.md"), root.join("docs/added.md")).unwrap();
+        let diags = ws_check(&root, &ws_added_trigger_and_doc());
+        assert_unverifiable(&diags, "docs/added.md");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r7a_added_symlink_parent_dir_fails_closed() {
+        use std::os::unix::fs::symlink;
+        let (_dir, root) = init_ws_repo(b"# Guide\n\nhello world\n");
+        std::fs::create_dir_all(root.join("outside_docs")).unwrap();
+        std::fs::write(
+            root.join("outside_docs/added.md"),
+            "smuggled different content\n",
+        )
+        .unwrap();
+        std::fs::remove_file(root.join("docs/guide.md")).unwrap();
+        std::fs::remove_dir(root.join("docs")).unwrap();
+        symlink(root.join("outside_docs"), root.join("docs")).unwrap();
+        let diags = ws_check(&root, &ws_added_trigger_and_doc());
+        assert_unverifiable(&diags, "docs/added.md");
+    }
+
+    #[test]
+    fn r7a_added_oversize_fails_closed() {
+        let (_dir, root) = init_ws_repo(b"# Guide\n\nhello world\n");
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(root.join("docs/added.md")).unwrap();
+            f.write_all(b"# Added\n\nhello world").unwrap();
+            let pad = vec![b' '; 64 * 1024];
+            for _ in 0..33 {
+                f.write_all(&pad).unwrap();
+            }
+            f.write_all(b"\n").unwrap();
+        }
+        let diags = ws_check(&root, &ws_added_trigger_and_doc());
+        assert_unverifiable(&diags, "docs/added.md");
     }
 }
