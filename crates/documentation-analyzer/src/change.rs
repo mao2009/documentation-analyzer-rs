@@ -5,6 +5,7 @@ use std::path::Path;
 use documentation_contract::Contract;
 use glob::Pattern;
 
+use crate::discovery::DocumentReadOutcome;
 use crate::git::{ChangeStatus, FileChange};
 use crate::{Diagnostic, Severity};
 
@@ -34,10 +35,84 @@ pub fn is_whitespace_only_change(base: &str, head: &str) -> bool {
 /// Read-only fetch of a path's content at `base` via
 /// [`git::show_blob`](crate::git::show_blob) (argument vector, no shell).
 /// `base` should be the pinned commit SHA the diff was computed against so
-/// every blob in one analysis shares a single snapshot. Returns `None` when
-/// the blob is unreadable (e.g. new file) so callers can fail soft.
-fn base_content(root: &Path, base: &str, path: &str) -> Option<String> {
-    crate::git::show_blob(root, base, path)
+/// every blob in one analysis shares a single snapshot.
+///
+/// The fetched bytes travel through the SAME discovery guards as worktree
+/// reads ([`crate::discovery::document_text_from_bytes`]: size cap,
+/// binary probe, UTF-8). No fail-soft case remains: a missing blob,
+/// undecodable output, or guard refusal all surface as a non-`Text`
+/// outcome so callers fail closed (DOC102), never skip.
+fn base_content(root: &Path, base: &str, path: &str) -> DocumentReadOutcome {
+    match crate::git::show_blob(root, base, path) {
+        Some(blob) => crate::discovery::document_text_from_bytes(blob.as_bytes()),
+        None => DocumentReadOutcome::Io("base blob unreadable (e.g. new file)".to_string()),
+    }
+}
+
+/// Join `path` onto `root`, refusing every trust escape: absolute paths,
+/// `..` escapes, and a symlink at ANY ancestor from `root` (exclusive)
+/// to the file (inclusive). Mirrors the freshness loader's resolver:
+/// [`crate::discovery::read_document_text`] only checks the final
+/// component, so a symlinked parent directory would otherwise smuggle
+/// outside content in while the terminal check stays silent. Fail-closed:
+/// any refusal maps to DOC102 downstream, never a skip.
+fn resolve_worktree_within_root(root: &Path, path: &str) -> Result<std::path::PathBuf, String> {
+    if path.trim().is_empty()
+        || path.contains("..")
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || Path::new(path).is_absolute()
+    {
+        return Err("unsafe document path".to_string());
+    }
+    // Lexical normalization: skip empty (duplicate `/`) and `.`
+    // segments; `..` cannot appear (rejected above, substring and
+    // component alike) so the join can never escape `root`.
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return Err("unsafe document path".to_string());
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        return Err("unsafe document path".to_string());
+    }
+    // Ancestry walk: every prefix from `root` (exclusive) to the file
+    // (inclusive) must not be a symlink. `symlink_metadata` never
+    // follows the final component, so this catches smuggled parent
+    // directories as well as terminal links (which the reader below
+    // double-checks). Missing prefixes (vanished files) fall through to
+    // the reader, which reports the concrete I/O error fail-closed.
+    let mut candidate = root.to_path_buf();
+    for part in &parts {
+        candidate = candidate.join(part);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err("refused to follow symlink in document path".to_string());
+            }
+            _ => {}
+        }
+    }
+    Ok(candidate)
+}
+
+/// One-line cause for a non-`Text` read outcome (fail-closed DOC102 detail).
+fn unreadable_cause(outcome: &DocumentReadOutcome) -> String {
+    match outcome {
+        DocumentReadOutcome::Text(_) => "readable".to_string(),
+        DocumentReadOutcome::Io(e) => e.clone(),
+        DocumentReadOutcome::NotText { reason } => {
+            format!("not a text document: {reason}")
+        }
+        DocumentReadOutcome::TooLarge { actual } => format!(
+            "exceeds size guard ({} bytes)",
+            actual.unwrap_or(crate::discovery::MAX_DOCUMENT_BYTES + 1)
+        ),
+    }
 }
 
 pub fn check_change_requirements(
@@ -58,8 +133,12 @@ pub fn check_change_requirements(
 /// [`crate::git::compute_changes`]. For each Modified doc change that
 /// satisfies a requirement, the base blob (`git show <base-sha>:<path>`) is
 /// compared against the worktree file; a whitespace-only delta emits a
-/// DOC102 error. Unreadable base content (new file) or unreadable worktree
-/// content is skipped fail-soft.
+/// DOC102 error. Unreadable base OR worktree content on either side
+/// emits a fail-closed DOC102 ("cannot be verified") instead of
+/// skipping, so unreadable content can never count as satisfying an
+/// obligation. No spec or contract text allows fail-soft here; the old
+/// fail-soft behavior was code-comment-only and is recorded as an
+/// adversarial gap.
 pub fn check_change_requirements_with_content(
     root: &Path,
     base: &str,
@@ -147,11 +226,50 @@ fn check_inner(
                     if c.status != ChangeStatus::Modified {
                         continue;
                     }
-                    let Some(base_text) = base_content(root, &pinned, &c.path) else {
-                        continue;
+                    // Fail-closed content comparison: BOTH sides travel
+                    // through the discovery guards (symlink refusal plus
+                    // ancestry check, non-regular refusal, size cap,
+                    // binary probe, UTF-8). Unreadable content on either
+                    // side can never count as satisfying the obligation.
+                    let base_outcome = base_content(root, &pinned, &c.path);
+                    let head_outcome = match resolve_worktree_within_root(root, &c.path) {
+                        Ok(candidate) => crate::discovery::read_document_text(&candidate),
+                        Err(e) => DocumentReadOutcome::Io(e),
                     };
-                    let Ok(head_text) = std::fs::read_to_string(root.join(&c.path)) else {
-                        continue;
+                    let (base_text, head_text) = match (base_outcome, head_outcome) {
+                        (DocumentReadOutcome::Text(base), DocumentReadOutcome::Text(head)) => {
+                            (base, head)
+                        }
+                        (base, head) => {
+                            let cause = match (&base, &head) {
+                                (DocumentReadOutcome::Text(_), other) => {
+                                    format!("worktree file unreadable: {}", unreadable_cause(other))
+                                }
+                                (other, _) => {
+                                    format!("base blob unreadable: {}", unreadable_cause(other))
+                                }
+                            };
+                            diagnostics.push(Diagnostic {
+                                id: "DOC102".to_string(),
+                                severity: Severity::Error,
+                                message: format!(
+                                    "documentation change cannot be verified: '{}' (requirement '{}'): {cause}",
+                                    c.path, req.id
+                                ),
+                                document_type: req.require.document_type.clone(),
+                                path: c.path.clone(),
+                                line: None,
+                                column: None,
+                                contract_ref: Some(format!("changeRequirements[{}]", req.id)),
+                                expected: Some("substantive documentation update".to_string()),
+                                actual: Some(cause),
+                                remediation: Some(
+                                    "Ensure the document is readable UTF-8 text within the size guard, then update its content."
+                                        .to_string(),
+                                ),
+                            });
+                            continue;
+                        }
                     };
                     if is_whitespace_only_change(&base_text, &head_text) {
                         diagnostics.push(Diagnostic {
@@ -822,6 +940,45 @@ mod tests {
         );
     }
 
+    /// R7 helper: repo with committed src/app.rs + docs/guide.md.
+    fn init_ws_repo(base_guide: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
+        require_git();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        assert!(git_run(&root, &["init", "-q"]));
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/app.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("docs/guide.md"), base_guide).unwrap();
+        assert!(git_run(&root, &["add", "."]));
+        assert!(git_run(
+            &root,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@test",
+                "commit",
+                "-qm",
+                "init"
+            ],
+        ));
+        (dir, root)
+    }
+
+    fn ws_trigger_and_doc() -> Vec<FileChange> {
+        vec![
+            FileChange {
+                path: "src/app.rs".to_string(),
+                status: ChangeStatus::Modified,
+            },
+            FileChange {
+                path: "docs/guide.md".to_string(),
+                status: ChangeStatus::Modified,
+            },
+        ]
+    }
+
     #[test]
     fn r8_require_paths_obligations_unchanged() {
         // Pure path requirements (no documentType) keep the legacy
@@ -857,5 +1014,184 @@ mod tests {
             diags.is_empty(),
             "require.paths matching is unchanged, got: {diags:?}"
         );
+    }
+
+    fn ws_check(root: &Path, changes: &[FileChange]) -> Vec<Diagnostic> {
+        let contract = contract_for_evasion();
+        let mut diags = Vec::new();
+        check_change_requirements_with_content(root, "HEAD", &contract, changes, &mut diags);
+        diags
+    }
+
+    /// R7 fail-closed shape: unreadable content on either side emits
+    /// DOC102 "cannot be verified" and never a whitespace-only claim.
+    fn assert_unverifiable(diags: &[Diagnostic], path: &str) {
+        assert!(
+            diags.iter().any(|d| d.id == "DOC102"
+                && d.severity == Severity::Error
+                && d.path == path
+                && d.message.contains("cannot be verified")),
+            "expected fail-closed DOC102 'cannot be verified', got: {diags:?}"
+        );
+        assert!(
+            diags.iter().all(|d| !d.message.contains("whitespace-only")),
+            "unreadable content must not be reported as whitespace-only, got: {diags:?}"
+        );
+    }
+
+    // R7: a symlink-swapped worktree file must fail closed, never be
+    // followed. Pre-fix `read_to_string` follows the link and stays
+    // silent on substantive outside content.
+    #[cfg(unix)]
+    #[test]
+    fn r7_symlink_swap_fails_closed() {
+        use std::os::unix::fs::symlink;
+        let (_dir, root) = init_ws_repo(b"# Guide\n\nhello world\n");
+        std::fs::write(root.join("outside.md"), "totally different content here\n").unwrap();
+        std::fs::remove_file(root.join("docs/guide.md")).unwrap();
+        symlink(root.join("outside.md"), root.join("docs/guide.md")).unwrap();
+        let changes = ws_trigger_and_doc();
+        let diags = ws_check(&root, &changes);
+        assert_unverifiable(&diags, "docs/guide.md");
+    }
+
+    // R7: a symlinked PARENT directory must fail closed too (the
+    // reader only checks the final component). Pre-fix the outside
+    // content is read through and stays silent.
+    #[cfg(unix)]
+    #[test]
+    fn r7_symlink_parent_dir_fails_closed() {
+        use std::os::unix::fs::symlink;
+        let (_dir, root) = init_ws_repo(b"# Guide\n\nhello world\n");
+        std::fs::create_dir_all(root.join("outside_docs")).unwrap();
+        std::fs::write(
+            root.join("outside_docs/guide.md"),
+            "smuggled different content\n",
+        )
+        .unwrap();
+        std::fs::remove_file(root.join("docs/guide.md")).unwrap();
+        std::fs::remove_dir(root.join("docs")).unwrap();
+        symlink(root.join("outside_docs"), root.join("docs")).unwrap();
+        let changes = ws_trigger_and_doc();
+        let diags = ws_check(&root, &changes);
+        assert_unverifiable(&diags, "docs/guide.md");
+    }
+
+    // R7: an over-guard worktree file with identical tokens must be
+    // refused, not reported whitespace-only. Pre-fix the uncapped read
+    // reports whitespace-only.
+    #[test]
+    fn r7_oversize_worktree_fails_closed() {
+        let (_dir, root) = init_ws_repo(b"# Guide\n\nhello world\n");
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(root.join("docs/guide.md")).unwrap();
+            f.write_all(b"# Guide\n\nhello world").unwrap();
+            let pad = vec![b' '; 64 * 1024];
+            for _ in 0..33 {
+                f.write_all(&pad).unwrap();
+            }
+            f.write_all(b"\n").unwrap();
+        }
+        let changes = ws_trigger_and_doc();
+        let diags = ws_check(&root, &changes);
+        assert_unverifiable(&diags, "docs/guide.md");
+    }
+
+    // R7: a vanished worktree file (diff says Modified) must fail
+    // closed. Pre-fix the failed read is skipped silently.
+    #[test]
+    fn r7_vanished_worktree_fails_closed() {
+        let (_dir, root) = init_ws_repo(b"# Guide\n\nhello world\n");
+        std::fs::remove_file(root.join("docs/guide.md")).unwrap();
+        let changes = ws_trigger_and_doc();
+        let diags = ws_check(&root, &changes);
+        assert_unverifiable(&diags, "docs/guide.md");
+    }
+
+    // R7: a directory in place of the worktree file is non-regular and
+    // must fail closed. Pre-fix the failed read is skipped silently.
+    #[test]
+    fn r7_dir_in_place_of_file_fails_closed() {
+        let (_dir, root) = init_ws_repo(b"# Guide\n\nhello world\n");
+        std::fs::remove_file(root.join("docs/guide.md")).unwrap();
+        std::fs::create_dir_all(root.join("docs/guide.md")).unwrap();
+        let changes = ws_trigger_and_doc();
+        let diags = ws_check(&root, &changes);
+        assert_unverifiable(&diags, "docs/guide.md");
+    }
+
+    // R7: a binary (NUL) worktree replacement with different tokens
+    // must fail closed. Pre-fix the plain read succeeds and stays
+    // silent (evasion).
+    #[test]
+    fn r7_binary_worktree_replacement_fails_closed() {
+        let (_dir, root) = init_ws_repo(b"# Guide\n\nhello world\n");
+        std::fs::write(
+            root.join("docs/guide.md"),
+            b"# Guide\x00\n\nhello brave new world\n",
+        )
+        .unwrap();
+        let changes = ws_trigger_and_doc();
+        let diags = ws_check(&root, &changes);
+        assert_unverifiable(&diags, "docs/guide.md");
+    }
+
+    // R7: a binary (NUL) base blob must fail closed on the base side.
+    // The NUL is valid UTF-8 so `git show` decodes it; only the byte
+    // guard refuses it. Pre-fix the comparison stays silent.
+    #[test]
+    fn r7_binary_base_blob_fails_closed() {
+        let (_dir, root) = init_ws_repo(b"# Guide\x00\n\nhello world\n");
+        std::fs::write(
+            root.join("docs/guide.md"),
+            "# Guide\n\nhello brave new world\n",
+        )
+        .unwrap();
+        let changes = ws_trigger_and_doc();
+        let diags = ws_check(&root, &changes);
+        assert_unverifiable(&diags, "docs/guide.md");
+    }
+
+    // R7: an over-guard base blob (mostly trailing whitespace, so the
+    // token streams match) must be refused, not reported
+    // whitespace-only. Pre-fix the uncapped `git show` read reports
+    // whitespace-only.
+    #[test]
+    fn r7_oversize_base_blob_fails_closed() {
+        require_git();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        assert!(git_run(&root, &["init", "-q"]));
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/app.rs"), "fn main() {}\n").unwrap();
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(root.join("docs/guide.md")).unwrap();
+            f.write_all(b"# Guide\n\nhello world").unwrap();
+            let pad = vec![b' '; 64 * 1024];
+            for _ in 0..33 {
+                f.write_all(&pad).unwrap();
+            }
+            f.write_all(b"\n").unwrap();
+        }
+        assert!(git_run(&root, &["add", "."]));
+        assert!(git_run(
+            &root,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@test",
+                "commit",
+                "-qm",
+                "init"
+            ],
+        ));
+        std::fs::write(root.join("docs/guide.md"), "# Guide\n\nhello   world\n").unwrap();
+        let changes = ws_trigger_and_doc();
+        let diags = ws_check(&root, &changes);
+        assert_unverifiable(&diags, "docs/guide.md");
     }
 }
