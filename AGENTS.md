@@ -35,3 +35,15 @@ Human and AI contributors must follow the agent workflow below.
 
 Stable IDs `DOC001`..`DOC401`. Explain with:
 `documentation-analyzer explain <ID>`.
+
+## GitHub management settings (Owner approval required for changes)
+
+- Do not add or change branch protection, rulesets, required approving
+  review counts, or required CI without explicit Owner approval.
+- Personal OSS development does not require approvals by a different
+  human reviewer as a GitHub check. Independent read-only reviewer
+  agents and Owner merge approval are the enforcement path.
+- Never register an AI independent review as a GitHub approving review.
+- Do not confuse CI success with Owner approval.
+- Merge the Owner-approved HEAD pinned by SHA; do not re-request
+  approval for the same HEAD.
