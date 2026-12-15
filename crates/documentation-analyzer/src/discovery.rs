@@ -52,13 +52,23 @@ pub enum DocumentReadOutcome {
     TooLarge { actual: Option<u64> },
 }
 
-/// Read a document with pre-checks: symlink refusal, metadata size
-/// pre-check, capped read, binary (NUL) probe, then UTF-8 validation.
+/// Read a document with pre-checks: symlink refusal, non-regular-file
+/// refusal, metadata size pre-check, capped read, binary (NUL) probe,
+/// then UTF-8 validation.
 pub fn read_document_text(path: &Path) -> DocumentReadOutcome {
     let meta_size: Option<u64> = match std::fs::symlink_metadata(path) {
         Ok(m) => {
             if m.file_type().is_symlink() {
                 return DocumentReadOutcome::Io("refused to follow symlink".to_string());
+            }
+            // R11: refuse every non-regular file (FIFO, socket, device,
+            // directory) via this metadata gate, BEFORE any open.
+            // Opening a FIFO for reading blocks forever; the type check
+            // runs first so such paths fail closed here and never block.
+            // Metadata failure itself stays fail-closed: the fallthrough
+            // below re-reports the concrete I/O error, never a skip.
+            if !m.file_type().is_file() {
+                return DocumentReadOutcome::Io("refused to read non-regular file".to_string());
             }
             if m.len() > MAX_DOCUMENT_BYTES {
                 return DocumentReadOutcome::TooLarge {
@@ -98,6 +108,34 @@ pub fn read_document_text(path: &Path) -> DocumentReadOutcome {
         };
     }
     match String::from_utf8(buf) {
+        Ok(text) => DocumentReadOutcome::Text(text),
+        Err(_) => DocumentReadOutcome::NotText {
+            reason: "invalid UTF-8".to_string(),
+        },
+    }
+}
+
+/// Validate already-fetched bytes (e.g. a `git show` blob) with the SAME
+/// guards as [`read_document_text`]: size cap, binary (NUL) probe, then
+/// UTF-8 validation. Lets callers that fetch content out-of-band (base
+/// blobs) reuse the read path instead of trusting raw bytes.
+/// Failure cases mirror [`read_document_text`]: over-guard bytes are
+/// [`DocumentReadOutcome::TooLarge`], NUL/invalid-UTF-8 bytes are
+/// [`DocumentReadOutcome::NotText`].
+pub fn document_text_from_bytes(bytes: &[u8]) -> DocumentReadOutcome {
+    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
+        return DocumentReadOutcome::TooLarge {
+            actual: Some(bytes.len() as u64),
+        };
+    }
+    // Binary probe: any NUL byte means "not a text document", even when
+    // the bytes are otherwise valid UTF-8 (which would parse as garbage).
+    if bytes.contains(&0u8) {
+        return DocumentReadOutcome::NotText {
+            reason: "binary content detected (NUL byte)".to_string(),
+        };
+    }
+    match String::from_utf8(bytes.to_vec()) {
         Ok(text) => DocumentReadOutcome::Text(text),
         Err(_) => DocumentReadOutcome::NotText {
             reason: "invalid UTF-8".to_string(),
@@ -811,5 +849,46 @@ mod tests {
             "classified binary bytes must stay DOC006, got: {:?}",
             result.diagnostics
         );
+    }
+
+    // R11: FIFOs must be refused by the metadata gate, never opened.
+    // Opening a FIFO for reading blocks forever, so the file-type
+    // check must run before any open. (Pre-fix this test hangs inside
+    // File::open; run it under `timeout` to observe the block.)
+    #[cfg(unix)]
+    #[test]
+    fn fifo_is_refused_without_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe.md");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo must be available for this test");
+        assert!(status.success(), "mkfifo failed");
+        match read_document_text(&fifo) {
+            DocumentReadOutcome::Io(e) => {
+                assert!(
+                    e.contains("non-regular"),
+                    "FIFO refusal must name the cause, got: {e}"
+                );
+            }
+            other => panic!("FIFO must be refused without opening, got {other:?}"),
+        }
+    }
+
+    // R11: directories are non-regular files too: refused by the
+    // metadata gate, never read.
+    #[test]
+    fn directory_is_refused_as_non_regular() {
+        let dir = tempfile::tempdir().unwrap();
+        match read_document_text(dir.path()) {
+            DocumentReadOutcome::Io(e) => {
+                assert!(
+                    e.contains("non-regular"),
+                    "directory refusal must name the cause, got: {e}"
+                );
+            }
+            other => panic!("directory must be refused, got {other:?}"),
+        }
     }
 }
