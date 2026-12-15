@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "documentTypes": [
+    {
+      "name": "adr",
+      "paths": ["docs/adr/*.md"],
+      "filenamePattern": "^[0-9]{4}-[a-z0-9-]+\\.md$",
+      "requiredMetadata": ["id", "status", "date"],
+      "requiredSections": ["Context", "Decision", "Alternatives", "Consequences"],
+      "allowedStatuses": ["proposed", "accepted", "rejected", "deprecated", "superseded"],
+      "uniqueIds": true,
+      "allowEmptySections": false
+    }
+  ],
+  "changeRequirements": [
+    {
+      "id": "architecture-change",
+      "when": { "paths": ["src/domain/**"] },
+      "require": { "documentType": "adr", "change": "added" }
+    }
+  ]
+}

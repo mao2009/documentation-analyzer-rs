@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "documentTypes": [
+    {
+      "name": "changelog",
+      "paths": ["CHANGELOG.md"],
+      "requiredMetadata": [],
+      "requiredSections": ["Added", "Fixed"],
+      "uniqueIds": false,
+      "allowEmptySections": true
+    }
+  ],
+  "changeRequirements": [
+    {
+      "id": "user-facing-change",
+      "when": { "paths": ["src/**"] },
+      "require": { "documentType": "changelog", "change": "added-or-modified" }
+    }
+  ]
+}

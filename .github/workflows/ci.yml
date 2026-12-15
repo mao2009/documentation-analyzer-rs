@@ -1,0 +1,75 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo build --workspace --release
+
+  compat:
+    # Never cancel sibling OS jobs when one fails: every platform's
+    # signal is required (a Windows-only path bug once hid behind
+    # fail-fast cancellation of the macOS job).
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.85
+      - run: cargo test --workspace --locked
+
+  self-check:
+    runs-on: ubuntu-latest
+    needs: rust
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --workspace
+      - run: ./target/debug/documentation-analyzer validate-contract --root . --contract documentation.contract.json
+      - run: ./target/debug/documentation-analyzer check --root . --contract documentation.contract.json --format text
+      # Merge gating must not trust the candidate contract alone: compare
+      # the worktree contract against the base-revision contract. A
+      # worktree-only pass is not approval. When the base has no contract
+      # yet (first introduction), introduction itself requires Owner review.
+      - name: trusted-contract check
+        run: |
+          if git cat-file -e 'origin/main:documentation.contract.json' 2>/dev/null; then
+            git show 'origin/main:documentation.contract.json' > /tmp/trusted-contract.json
+            ./target/debug/documentation-analyzer check --root . --contract documentation.contract.json --base origin/main --trusted-contract /tmp/trusted-contract.json --format text
+          else
+            echo 'No trusted contract at origin/main; worktree-only check above applies. Contract introduction requires Owner review.'
+          fi
