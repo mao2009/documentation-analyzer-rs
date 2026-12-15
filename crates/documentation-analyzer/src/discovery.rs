@@ -9,6 +9,16 @@
 //!   refusal already carries symlink wording; DOC010 stays reserved for
 //!   real unclassified documents. Symlinks outside every documentType
 //!   keep the historical skip behavior (out of scope, avoids noise).
+//! - A symlink that itself classifies to nothing but sits where a
+//!   classified directory is expected (R9-a: some `documentTypes[].paths`
+//!   pattern lives strictly under the symlink's rel, e.g. `docs/api`
+//!   replaced by a link while `docs/api/*.md` is classified) is returned
+//!   as a classified entry of the first expecting type, so the read path
+//!   fails closed with the same DOC006 refusal instead of letting the
+//!   hidden documents vanish silently. This is a pure string-prefix
+//!   check on the pattern text (`pattern.starts_with(rel + "/")`); it
+//!   never evaluates glob semantics, never follows the link, and never
+//!   reads outside content.
 //! - Absolute patterns, `..`, and escapes outside `root` are rejected.
 //! - Classification is first-match-wins over `documentTypes` order.
 //! - Non-UTF-8 paths are disambiguated deterministically (FNV-1a suffix).
@@ -19,7 +29,12 @@
 //! report as symlinks (platform `std` behavior) and are then handled as
 //! plain entries; TOCTOU swaps between discovery and reading (a file
 //! replaced by a symlink mid-run) still fail closed because the read
-//! path re-checks `symlink_metadata` at open time.
+//! path re-checks `symlink_metadata` at open time. The R9-a ancestor
+//! check is literal-text only: a symlink nested *inside* a classified
+//! tree (e.g. `docs/api/sub` with only `docs/api/*.md` classified) or
+//! under a recursive `**` pattern matches no pattern by string prefix
+//! and stays skipped in worktree-only mode; `--base` diffs still catch
+//! those deletions via DOC108.
 
 use std::path::{Path, PathBuf};
 
@@ -250,9 +265,15 @@ pub fn discover_files(root: &Path, contract: &Contract) -> anyhow::Result<Vec<Di
         // like a regular file: an in-scope symlink is returned as a
         // classified entry and the read path fails closed on it (DOC006
         // "refused to follow symlink"); an out-of-scope symlink keeps
-        // the historical skip. This also covers a symlinked parent dir
-        // hiding classified docs: the symlink itself is what discovery
-        // encounters, and it is diagnosed iff its own rel classifies.
+        // the historical skip. R9-a: a symlinked parent dir hiding
+        // classified docs yields only the link itself from walkdir (a
+        // symlinked dir is never descended), and its bare rel (e.g.
+        // `docs/api`) classifies to nothing -- so without a further check
+        // the hidden documents would vanish silently. When the rel sits
+        // where a classified directory is expected (a `paths` pattern
+        // lives strictly under it), return the link as a classified
+        // entry of the first expecting type: the read path refuses it
+        // with the same DOC006, fail-closed, still never following it.
         if entry.file_type().is_symlink() {
             let rel_path = entry
                 .path()
@@ -263,6 +284,12 @@ pub fn discover_files(root: &Path, contract: &Contract) -> anyhow::Result<Vec<Di
                 continue;
             }
             if let Some(doc_type) = classify(&rel, contract)? {
+                out.push(DiscoveredFile {
+                    path: entry.path().to_path_buf(),
+                    rel,
+                    document_type: Some(doc_type),
+                });
+            } else if let Some(doc_type) = expecting_document_type(&rel, contract)? {
                 out.push(DiscoveredFile {
                     path: entry.path().to_path_buf(),
                     rel,
@@ -320,6 +347,40 @@ fn matches_any(patterns: &[String], rel: &str) -> anyhow::Result<bool> {
 pub(crate) fn classify(rel: &str, contract: &Contract) -> anyhow::Result<Option<String>> {
     for dt in &contract.document_types {
         if matches_any(&dt.paths, rel)? && !matches_any(&dt.exclude, rel)? {
+            return Ok(Some(dt.name.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// R9-a: the first documentType that expects documents *under* `rel`.
+///
+/// `rel` is a symlink that [`classify`] already rejected (nothing or an
+/// exclusion). When a `documentTypes[].paths` pattern lives strictly
+/// under `rel` (`pattern.starts_with(rel + "/")`), `rel` is where a
+/// classified directory is expected -- typically a whole classified dir
+/// (e.g. `docs/api` for `docs/api/*.md`) replaced by a symlink -- so the
+/// caller returns the link as a classified entry and the read path fails
+/// closed (DOC006 symlink refusal) instead of dropping hidden docs
+/// silently. First-match-wins over `documentTypes` order, like
+/// [`classify`]. Pure string-prefix comparison on the pattern text: no
+/// glob semantics are evaluated, the link is never followed, and nothing
+/// outside `root` is read.
+///
+/// An exact `paths` hit for `rel` itself means discovery already spoke:
+/// [`classify`] returned `None`, so the hit can only be an exclusion,
+/// and excluded paths stay out of scope (returns `None`). Patterns that
+/// merely pass *through* `rel` without a strict string prefix (nested
+/// mid-tree links, recursive `**` globs) are not detected; those stay
+/// skipped here and remain covered by DOC108 under `--base` diffs.
+fn expecting_document_type(rel: &str, contract: &Contract) -> anyhow::Result<Option<String>> {
+    let prefix = format!("{rel}/");
+    for dt in &contract.document_types {
+        // Exact pattern hit + classify None == excluded: stay silent.
+        if matches_any(&dt.paths, rel)? {
+            return Ok(None);
+        }
+        if dt.paths.iter().any(|p| p.starts_with(&prefix)) {
             return Ok(Some(dt.name.clone()));
         }
     }
@@ -698,6 +759,181 @@ mod tests {
                 .any(|d| d.path.contains("assets/dangling")),
             "out-of-scope dangling links stay silent, got: {:?}",
             result.diagnostics
+        );
+    }
+
+    // R9-a: a symlinked parent dir hiding classified docs (walkdir never
+    // descends into it, so only the bare link rel is seen) is returned
+    // as a classified entry of the first expecting type and fails closed
+    // with DOC006 -- never followed, never parsed, never silent.
+    #[cfg(unix)]
+    #[test]
+    fn parent_dir_symlink_hiding_classified_docs_fails_closed() {
+        use std::os::unix::fs::symlink;
+        let contract: Contract = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "documentTypes": [{"name": "api", "paths": ["docs/api/*.md"]}]
+        }))
+        .unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write_bytes(outside.path(), "evil.md", b"# Smuggled\n");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+        symlink(outside.path(), dir.path().join("docs/api")).unwrap();
+        let files = discover_files(dir.path(), &contract).unwrap();
+        let link = files
+            .iter()
+            .find(|f| f.rel == "docs/api")
+            .expect("dir symlink where classified docs are expected must be an entry");
+        assert_eq!(link.document_type.as_deref(), Some("api"));
+        // End-to-end: outside content is never read; DOC006 names the link.
+        let result =
+            crate::analyze(dir.path(), &contract, &crate::AnalyzeOptions::default()).unwrap();
+        assert!(
+            !result.documents.iter().any(|d| d.rel.contains("evil")),
+            "outside content must never be parsed: {:?}",
+            result.documents
+        );
+        let diag = result
+            .diagnostics
+            .iter()
+            .find(|d| d.id == "DOC006" && d.path == "docs/api")
+            .expect("expected DOC006 for the hiding dir symlink");
+        assert_eq!(diag.severity, crate::Severity::Error);
+        assert!(
+            diag.message.contains("refused to follow symlink"),
+            "symlink wording required, got: {}",
+            diag.message
+        );
+        assert_eq!(diag.document_type.as_deref(), Some("api"));
+    }
+
+    // R9-a: a dangling link where a classified dir is expected is equally
+    // fail-closed (the link target type is never probed -- following it
+    // even for metadata is forbidden -- so dangling and live links share
+    // the DOC006 path).
+    #[cfg(unix)]
+    #[test]
+    fn dangling_parent_dir_symlink_fails_closed() {
+        use std::os::unix::fs::symlink;
+        let contract: Contract = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "documentTypes": [{"name": "api", "paths": ["docs/api/*.md"]}]
+        }))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+        symlink(
+            dir.path().join("docs/no-such-dir"),
+            dir.path().join("docs/api"),
+        )
+        .unwrap();
+        let files = discover_files(dir.path(), &contract).unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .find(|f| f.rel == "docs/api")
+                .expect("dangling dir symlink must be an entry")
+                .document_type
+                .as_deref(),
+            Some("api")
+        );
+        let result =
+            crate::analyze(dir.path(), &contract, &crate::AnalyzeOptions::default()).unwrap();
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.id == "DOC006" && d.path == "docs/api"),
+            "dangling dir symlink must be DOC006, got: {:?}",
+            result.diagnostics
+        );
+    }
+
+    // R9-a: a dir symlink with no classified pattern beneath it keeps the
+    // historical skip (out of scope, avoids noise).
+    #[cfg(unix)]
+    #[test]
+    fn parent_dir_symlink_out_of_scope_stays_skipped() {
+        use std::os::unix::fs::symlink;
+        let contract: Contract = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "documentTypes": [{"name": "api", "paths": ["docs/api/*.md"]}]
+        }))
+        .unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write_bytes(outside.path(), "evil.md", b"# Smuggled\n");
+        let dir = tempfile::tempdir().unwrap();
+        write_bytes(dir.path(), "docs/api/real.md", b"# Real\n");
+        symlink(outside.path(), dir.path().join("shared")).unwrap();
+        let files = discover_files(dir.path(), &contract).unwrap();
+        assert!(files.iter().any(|f| f.rel == "docs/api/real.md"));
+        assert!(!files.iter().any(|f| f.rel.contains("shared")));
+        let result =
+            crate::analyze(dir.path(), &contract, &crate::AnalyzeOptions::default()).unwrap();
+        assert!(
+            !result.diagnostics.iter().any(|d| d.path.contains("shared")),
+            "out-of-scope dir symlink stays silent, got: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result.diagnostics.is_empty(),
+            "unrelated dir link must not add noise, got: {:?}",
+            result.diagnostics
+        );
+    }
+
+    // R9-a preserves exclude semantics: a rel the contract explicitly
+    // excludes stays out of scope even though a pattern names it.
+    #[cfg(unix)]
+    #[test]
+    fn excluded_rel_symlink_stays_silent() {
+        use std::os::unix::fs::symlink;
+        let contract: Contract = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "documentTypes": [{
+                "name": "api",
+                "paths": ["docs/api"],
+                "exclude": ["docs/api"]
+            }]
+        }))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+        symlink("/etc/hostname", dir.path().join("docs/api")).unwrap();
+        let files = discover_files(dir.path(), &contract).unwrap();
+        assert!(
+            !files.iter().any(|f| f.rel == "docs/api"),
+            "excluded rel must not become an entry: {:?}",
+            files.iter().map(|f| &f.rel).collect::<Vec<_>>()
+        );
+    }
+
+    // R9-a follows first-match-wins over documentTypes order, like classify.
+    #[cfg(unix)]
+    #[test]
+    fn first_expecting_type_wins_for_dir_symlink() {
+        use std::os::unix::fs::symlink;
+        let contract: Contract = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "documentTypes": [
+                {"name": "first", "paths": ["docs/api/*.md"]},
+                {"name": "second", "paths": ["docs/api/*.md"]}
+            ]
+        }))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+        symlink("/etc/hostname", dir.path().join("docs/api")).unwrap();
+        let files = discover_files(dir.path(), &contract).unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .find(|f| f.rel == "docs/api")
+                .expect("dir symlink must be an entry")
+                .document_type
+                .as_deref(),
+            Some("first")
         );
     }
 
