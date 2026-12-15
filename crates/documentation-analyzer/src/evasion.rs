@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use documentation_contract::{default_banned_placeholders, Contract};
+use documentation_contract::{default_banned_placeholders, placeholder_key, Contract};
 
 use crate::git::FileChange;
 use crate::{Diagnostic, Severity};
@@ -138,12 +138,14 @@ pub fn check_against_trusted(
                 // effective set) is the weakest change of all and keeps its
                 // historic single diagnostic. Equal effective sets --
                 // including reordered or explicit-full-default lists -- stay
-                // silent. Comparison folds ASCII case: the engine matches
-                // ASCII-alpha placeholders case-insensitively on word
-                // boundaries (`contains_placeholder` in rules.rs), while
-                // non-ASCII tokens match exactly, for which folding is a
-                // no-op on the comparison keys only (messages keep the
-                // trusted spelling).
+                // silent. Comparison keys both sides with the canonical
+                // `placeholder_key` (contract crate), which implements
+                // EXACTLY the engine rule (`contains_placeholder` in
+                // rules.rs): all-ASCII-alpha tokens fold case, every other
+                // token compares exactly. A blanket lowercase would call a
+                // case-only swap of an exact-match token (e.g. TODO: ->
+                // todo:) equal while enforcement differs. Messages keep the
+                // trusted spelling.
                 {
                     let t_eff = effective_banned_placeholders(&tdt.banned_placeholders);
                     let c_eff = effective_banned_placeholders(&cdt.banned_placeholders);
@@ -155,9 +157,9 @@ pub fn check_against_trusted(
                         ));
                     } else {
                         let c_keys: Vec<String> =
-                            c_eff.iter().map(|s| s.to_ascii_lowercase()).collect();
+                            c_eff.iter().map(|s| placeholder_key(s)).collect();
                         for ph in &t_eff {
-                            if !c_keys.contains(&ph.to_ascii_lowercase()) {
+                            if !c_keys.contains(&placeholder_key(ph)) {
                                 diagnostics.push(mk_relax(
                                     "DOC202",
                                     &tdt.name,
@@ -296,12 +298,18 @@ pub fn check_against_trusted(
                         }
                     }
                 }
-                // exclude: added exclusions shrink the verified set (DOC203).
-                // Removing an exclusion widens the classified set (more
-                // files verified) and stays silent as a tightening. Added
-                // exclusions flag conservatively even when they only remove
-                // already-unclassified files (harmless yet still flagged;
-                // Owner approval clears it).
+                // exclude: classification is first-match-wins, so ANY
+                // exclude-set change on a surviving type can re-route
+                // files. Added exclusions shrink the verified set (->
+                // DOC203). Removed exclusions are NOT a pure tightening:
+                // dropping an EARLIER type's exclusion lets that type win
+                // first-match for files the trusted contract classified
+                // under a stricter LATER type (-> DOC202). Exact-string
+                // comparison only (no glob-inclusion solver): set-membership
+                // in both directions, so a pure reorder of an identical
+                // set stays silent. Added exclusions flag conservatively
+                // even when they only remove already-unclassified files
+                // (harmless yet still flagged; Owner approval clears it).
                 for e in &cdt.exclude {
                     if !tdt.exclude.contains(e) {
                         diagnostics.push(Diagnostic {
@@ -324,6 +332,15 @@ pub fn check_against_trusted(
                                 "Remove the exclusion or obtain Owner approval.".to_string(),
                             ),
                         });
+                    }
+                }
+                for e in &tdt.exclude {
+                    if !cdt.exclude.contains(e) {
+                        diagnostics.push(mk_relax(
+                            "DOC202",
+                            &tdt.name,
+                            format!("exclude pattern '{e}' was removed from documentType"),
+                        ));
                     }
                 }
             }
@@ -1213,9 +1230,123 @@ mod tests {
     }
 
     #[test]
-    fn removed_exclude_is_silent_tightening() {
-        // Removing an exclusion widens the classified (verified) set: more
-        // files checked, so it stays silent.
+    fn removed_exclude_is_doc202_r10_rerouting() {
+        // R10: removing an exclusion is silent today. It must flag as
+        // DOC202: under first-match-wins, dropping an EARLIER type's
+        // exclusion re-routes files that the trusted contract classified
+        // under a stricter LATER type into the earlier (laxer) type.
+        // Fixture: trusted classifies `docs/strict-x.md` as `strict`
+        // (early type excludes it); candidate drops the exclusion so the
+        // lax early type wins first-match.
+        fn classify(names_paths_excl: &[(&str, &[&str], &[&str])], rel: &str) -> Option<String> {
+            for (name, paths, excl) in names_paths_excl {
+                let hit = paths.iter().any(|p| {
+                    glob::Pattern::new(p).is_ok_and(|pat| {
+                        pat.matches_with(
+                            rel,
+                            glob::MatchOptions {
+                                case_sensitive: true,
+                                require_literal_separator: true,
+                                require_literal_leading_dot: false,
+                            },
+                        )
+                    })
+                });
+                let excluded = excl.iter().any(|p| {
+                    glob::Pattern::new(p).is_ok_and(|pat| {
+                        pat.matches_with(
+                            rel,
+                            glob::MatchOptions {
+                                case_sensitive: true,
+                                require_literal_separator: true,
+                                require_literal_leading_dot: false,
+                            },
+                        )
+                    })
+                });
+                if hit && !excluded {
+                    return Some((*name).to_string());
+                }
+            }
+            None
+        }
+        let trusted_cfg: Vec<(&str, &[&str], &[&str])> = vec![
+            ("early", &["docs/*.md"], &["docs/strict-*.md"]),
+            ("strict", &["docs/strict-*.md"], &[]),
+        ];
+        let candidate_cfg: Vec<(&str, &[&str], &[&str])> = vec![
+            ("early", &["docs/*.md"], &[]),
+            ("strict", &["docs/strict-*.md"], &[]),
+        ];
+        assert_eq!(
+            classify(&trusted_cfg, "docs/strict-x.md").as_deref(),
+            Some("strict")
+        );
+        assert_eq!(
+            classify(&candidate_cfg, "docs/strict-x.md").as_deref(),
+            Some("early"),
+            "dropping the early exclusion must re-route the file in simulation"
+        );
+        // And the evasion check must flag that exact removal as DOC202.
+        let mk = |early_exclude: serde_json::Value| {
+            serde_json::from_value::<Contract>(json!({
+                "schemaVersion": 1,
+                "documentTypes": [
+                    {"name": "early", "paths": ["docs/*.md"], "exclude": early_exclude},
+                    {"name": "strict", "paths": ["docs/strict-*.md"],
+                     "requiredSections": ["Context"]}
+                ],
+                "changeRequirements": [],
+                "protected": {"paths": []}
+            }))
+            .unwrap()
+        };
+        let (t, c) = (mk(json!(["docs/strict-*.md"])), mk(json!([])));
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags).iter().any(|d| d
+                .actual
+                .as_deref()
+                .unwrap_or("")
+                .contains("docs/strict-*.md")),
+            "removed exclusion must be DOC202, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn exclude_pure_reorder_stays_silent() {
+        // Set-identical excludes in a different order compare equal
+        // (normalize: sort-compare via set membership): silent.
+        let mk = |excl: serde_json::Value| {
+            serde_json::from_value::<Contract>(json!({
+                "schemaVersion": 1,
+                "documentTypes": [
+                    {"name": "early", "paths": ["docs/*.md"], "exclude": excl}
+                ],
+                "changeRequirements": [],
+                "protected": {"paths": []}
+            }))
+            .unwrap()
+        };
+        let (t, c) = (
+            mk(json!(["docs/a-*.md", "docs/b-*.md"])),
+            mk(json!(["docs/b-*.md", "docs/a-*.md"])),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            diags.is_empty(),
+            "pure exclude reorder must stay silent, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn removed_exclude_is_doc202_not_silent() {
+        // R10: removing an exclusion widens the earlier type's match set,
+        // which can re-route files under first-match-wins (see
+        // `removed_exclude_is_doc202_r10_rerouting`), so every removal
+        // flags as DOC202 (fail-closed; Owner approval clears it).
         let (t, c) = contracts(
             adr_type("adr", |dt| {
                 dt["exclude"] = json!(["docs/adr/draft-*.md"]);
@@ -1225,8 +1356,12 @@ mod tests {
         let mut diags = Vec::new();
         check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
         assert!(
-            diags.is_empty(),
-            "exclude removal is a tightening, must stay silent, got: {diags:?}"
+            doc202s(&diags).iter().any(|d| d
+                .actual
+                .as_deref()
+                .unwrap_or("")
+                .contains("docs/adr/draft-*.md")),
+            "exclude removal must be DOC202, got: {diags:?}"
         );
     }
 
@@ -1817,6 +1952,80 @@ mod tests {
         assert!(
             !doc202s(&diags).is_empty(),
             "explicit disable from a non-empty policy must flag, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn placeholder_exact_match_tokens_flag_on_case_only_swap() {
+        // R12 semantic matrix: the engine (`contains_placeholder` in
+        // rules.rs) folds case ONLY for all-ASCII-alpha tokens; every
+        // other token matches exactly (`body.contains`). The evasion
+        // comparison must key identically, so case-only swaps of
+        // exact-match tokens flag while ASCII-alpha swaps stay silent.
+        // Symbol-bearing token: TODO: vs todo: differ in enforcement.
+        let (t, c) = contracts(
+            adr_type("adr", |dt| {
+                dt["bannedPlaceholders"] = json!(["TODO:"]);
+            }),
+            adr_type("adr", |dt| {
+                dt["bannedPlaceholders"] = json!(["todo:"]);
+            }),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags)
+                .iter()
+                .any(|d| d.actual.as_deref().unwrap_or("").contains("TODO:")),
+            "case-only swap of exact-match token TODO: must flag, got: {diags:?}"
+        );
+        // Digit-bearing token: FIXME1 vs fixme1 differ in enforcement.
+        let (t, c) = contracts(
+            adr_type("adr", |dt| {
+                dt["bannedPlaceholders"] = json!(["FIXME1"]);
+            }),
+            adr_type("adr", |dt| {
+                dt["bannedPlaceholders"] = json!(["fixme1"]);
+            }),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            doc202s(&diags)
+                .iter()
+                .any(|d| d.actual.as_deref().unwrap_or("").contains("FIXME1")),
+            "case-only swap of exact-match token FIXME1 must flag, got: {diags:?}"
+        );
+        // ASCII-alpha-only token: TODO vs todo enforce identically: silent.
+        let (t, c) = contracts(
+            adr_type("adr", |dt| {
+                dt["bannedPlaceholders"] = json!(["TODO"]);
+            }),
+            adr_type("adr", |dt| {
+                dt["bannedPlaceholders"] = json!(["todo"]);
+            }),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            diags.is_empty(),
+            "case-only swap of ASCII-alpha token TODO must stay silent, got: {diags:?}"
+        );
+        // Non-ASCII tokens match exactly: identical stays silent, and
+        // distinct tokens flag like any other removal.
+        let (t, c) = contracts(
+            adr_type("adr", |dt| {
+                dt["bannedPlaceholders"] = json!(["\u{672a}\u{8a18}\u{5165}"]);
+            }),
+            adr_type("adr", |dt| {
+                dt["bannedPlaceholders"] = json!(["\u{672a}\u{8a18}\u{5165}"]);
+            }),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &t, &c, &[], &mut diags);
+        assert!(
+            diags.is_empty(),
+            "identical non-ASCII token must stay silent, got: {diags:?}"
         );
     }
 }

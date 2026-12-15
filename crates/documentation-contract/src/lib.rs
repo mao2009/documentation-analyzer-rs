@@ -115,6 +115,29 @@ pub fn default_banned_placeholders() -> Vec<String> {
     ]
 }
 
+/// Canonical comparison key for a banned-placeholder token, mirroring the
+/// engine matching rule in `documentation-analyzer::rules`
+/// (`contains_placeholder`): a token composed entirely of ASCII letters
+/// matches case-insensitively on word boundaries, so its key is the
+/// ASCII-lowercased form; every other token (digits, symbols, non-ASCII,
+/// empty) matches exactly, so its key is the token unchanged. Evasion
+/// comparison must key both sides with this function -- never a blanket
+/// lowercase -- or case-only swaps of exact-match tokens compare silent
+/// while enforcement differs.
+///
+/// Lane C owns this definition for evasion comparison; check-time
+/// enforcement adopts the same function in a supervisor-wired follow-up.
+/// The token lists on both sides are identical today (rules.rs expands
+/// `None` via `default_banned_placeholders` from this crate), so adopting
+/// the shared key changes no check-time behavior.
+pub fn placeholder_key(token: &str) -> String {
+    if token.chars().all(|c| c.is_ascii_alphabetic()) {
+        token.to_ascii_lowercase()
+    } else {
+        token.to_string()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChangeRequirement {
@@ -941,5 +964,34 @@ mod tests {
             serde_json::from_value(serde_json::json!({"name": "g", "paths": ["docs/*.md"]}))
                 .unwrap();
         assert!(dt.banned_placeholders.is_none());
+    }
+
+    #[test]
+    fn placeholder_key_folds_ascii_alpha_only() {
+        // ASCII-letters-only tokens match case-insensitively in the
+        // engine, so their keys fold: TODO == todo.
+        assert_eq!(placeholder_key("TODO"), placeholder_key("todo"));
+        assert_eq!(placeholder_key("Todo"), "todo");
+        // Tokens with symbols match exactly: TODO: != todo:.
+        assert_ne!(placeholder_key("TODO:"), placeholder_key("todo:"));
+        assert_eq!(placeholder_key("TODO:"), "TODO:");
+        assert_eq!(placeholder_key("todo:"), "todo:");
+        // Tokens with digits match exactly: FIXME1 != fixme1.
+        assert_ne!(placeholder_key("FIXME1"), placeholder_key("fixme1"));
+        assert_eq!(placeholder_key("FIXME1"), "FIXME1");
+        // Non-ASCII tokens match exactly: folding is a no-op key-wise.
+        assert_eq!(
+            placeholder_key("\u{672a}\u{8a18}\u{5165}"),
+            "\u{672a}\u{8a18}\u{5165}"
+        );
+        assert_ne!(
+            placeholder_key("\u{672a}\u{8a18}\u{5165}"),
+            placeholder_key("todo")
+        );
+        // Empty token: vacuous all-alpha in the engine; key is empty either way.
+        assert_eq!(placeholder_key(""), "");
+        // Mixed ASCII alphanumeric / underscore also match exactly.
+        assert_ne!(placeholder_key("TODO_X"), placeholder_key("todo_x"));
+        assert_ne!(placeholder_key("A1"), placeholder_key("a1"));
     }
 }
