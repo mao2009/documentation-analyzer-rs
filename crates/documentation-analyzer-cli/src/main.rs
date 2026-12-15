@@ -270,7 +270,7 @@ fn explain_text(id: &str) -> Result<String, ()> {
         "DOC003" => "DOC003 empty section: fill the section body with real content; whitespace or HTML comments alone do not count.",
         "DOC004" => "DOC004 filename violation: rename the file to match filenamePattern.",
         "DOC005" => "DOC005 (planned; not yet emitted) placement violation. Reserved for required-placement rules beyond paths classification.",
-        "DOC006" => "DOC006 missing required metadata: add the key to the YAML front matter. A value of \"-\" is an unfilled template marker, not real content: replace it with the actual value before requesting review.",
+        "DOC006" => "DOC006 unreadable or invalid document input (missing required metadata; \"-\" template marker; refused symlink/non-regular file; invalid UTF-8; NUL bytes; refused front matter): fix the cause and re-run. Fail-closed: never a silent pass.",
         "DOC007" => "DOC007 invalid metadata value: use one of the allowed values.",
         "DOC008" => "DOC008 duplicate document id: assign a unique id to each document; align ADR id with filename.",
         "DOC009" => "DOC009 broken reference: fix the relative link or anchor; external URLs are not fetched.",
@@ -278,7 +278,7 @@ fn explain_text(id: &str) -> Result<String, ()> {
         "DOC011" => "DOC011 banned placeholder: replace TODO/TBD/FIXME-style placeholders with final text. Inline code spans are exempt; fenced code is never scanned.",
         "DOC012" => "DOC012 section order violation: reorder sections to match sectionOrder.",
         "DOC101" => "DOC101 missing ADR/document creation: the source change requires a new ADR or document in the same change.",
-        "DOC102" => "DOC102 missing document update / git failure: update the required docs, or fix the unresolvable --base commit (fail-closed).",
+        "DOC102" => "DOC102 missing document update / git failure / unreadable obligation content (cannot be verified, incl. oversize base blobs and whitespace-only edits): update the required docs, or fix the unresolvable --base commit (fail-closed).",
         "DOC103" => "DOC103 accepted-ADR modification: accepted ADR bodies are immutable (metadata-only edits allowed); create a superseding ADR instead. Enforced on --base/--head diffs.",
         "DOC104" => "DOC104 invalid status transition: follow the statusTransitions map. Enforced on --base/--head diffs; types without a map allow any transition.",
         "DOC105" => "DOC105 missing successor: a superseded ADR must name an existing successor ADR.",
@@ -294,7 +294,7 @@ fn explain_text(id: &str) -> Result<String, ()> {
         "DOC301" => "DOC301 (partial) traceability: broken local links/anchors are enforced today; required-reference relations are planned.",
         "DOC302" => "DOC302 value mismatch: a regex-captured document claim differs from its structured source value. Comparison is byte-exact against the canonical scalar (strings as-is, shortest-decimal integers, shortest-roundtrip floats, true/false); fenced and inline code never count. Historical document types are exempt. Fix the claim or update the source.",
         "DOC303" => "DOC303 orphan document: a classified document unreachable from freshness.orphanDocuments entry points (reachability is transitive; entry points, excludes, and historical types are exempt). Link it from an entry-point-reachable page or add an entry point.",
-        "DOC401" => "DOC401 over-documentation: the change adds too much, too large, or disallowed documentation. Add only what the change needs.",
+        "DOC401" => "DOC401 over-documentation or oversized input: the change adds too much, too large (single documents over 2 MiB, incl. capped reads), or disallowed documentation. Split, shrink, or request an explicit exception.",
         _ => return Err(()),
     };
     Ok(format!("{upper}: {body}"))
