@@ -280,7 +280,7 @@ pub fn analyze(
 
     if !changes.is_empty() {
         // Content-aware entry point: enables whitespace-only evasion
-        // detection (fail-soft inside). Pinned SHA keeps `git show`
+        // detection (fail-closed DOC102 inside). Pinned SHA keeps `git show`
         // aligned with the diff snapshot.
         change::check_change_requirements_with_content(
             root,
