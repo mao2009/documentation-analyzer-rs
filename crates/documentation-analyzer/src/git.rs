@@ -173,16 +173,33 @@ pub fn resolve_base(root: &Path, base: &str) -> Result<String, GitError> {
     Ok(sha)
 }
 
-/// True when `documentation.contract.json` exists at the resolved base
-/// commit. One read-only `git cat-file -e <sha>:<path>` query (argument
-/// vector, no shell); a missing path or any git failure is `false`, so the
-/// caller reports `absent` rather than inventing a contract.
-pub fn contract_at_base(root: &Path, base_sha: &str) -> bool {
+/// Presence of a contract file at a resolved base commit.
+///
+/// `Unreadable` is distinct from `Absent`: a git failure must never be
+/// mistaken for "the contract did not exist yet" (which would falsely claim
+/// first introduction and skip trusted-contract verification).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlobPresence {
+    Present,
+    Absent,
+    Unreadable,
+}
+
+/// Presence of `contract_path` at the resolved base commit. One read-only
+/// `git cat-file -e <sha>:<path>` query (argument vector, no shell). A
+/// missing path is `Absent`; any other git failure (not a repository, bad
+/// object, spawn failure) is `Unreadable`.
+pub fn contract_at_base(root: &Path, base_sha: &str, contract_path: &Path) -> BlobPresence {
     if reject_flag_like(base_sha).is_err() {
-        return false;
+        return BlobPresence::Unreadable;
     }
-    let spec = format!("{base_sha}:documentation.contract.json");
-    Command::new("git")
+    let raw = contract_path.to_string_lossy();
+    let rel = raw.strip_prefix("./").unwrap_or(&raw);
+    if rel.is_empty() || rel.starts_with('-') {
+        return BlobPresence::Unreadable;
+    }
+    let spec = format!("{base_sha}:{rel}");
+    match Command::new("git")
         .arg("-C")
         .arg(root)
         .arg("-c")
@@ -192,8 +209,24 @@ pub fn contract_at_base(root: &Path, base_sha: &str) -> bool {
         .arg("-e")
         .arg(&spec)
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    {
+        Ok(out) if out.status.success() => BlobPresence::Present,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            // Base SHA is already resolved; the only routine failure is a
+            // path absent from that tree. Git phrases it differently when
+            // the file exists in the worktree ("exists on disk, but not
+            // in"), so both count as Absent. Everything else is
+            // unreadable.
+            if stderr.contains("does not exist in") || stderr.contains("exists on disk, but not in")
+            {
+                BlobPresence::Absent
+            } else {
+                BlobPresence::Unreadable
+            }
+        }
+        Err(_) => BlobPresence::Unreadable,
+    }
 }
 
 /// Parse `git diff --name-status -z` output (`STATUS\0PATH\0...`).
@@ -634,6 +667,32 @@ mod tests {
         assert!(
             !changes.iter().any(|c| c.status == ChangeStatus::Renamed),
             "no Renamed status expected with --no-renames: {changes:?}"
+        );
+    }
+
+    #[test]
+    fn contract_at_base_distinguishes_present_absent_unreadable() {
+        require_git();
+        let (_dir, root) = init_repo_with_commit().expect("test git repo setup must succeed");
+        let contract = std::path::Path::new("documentation.contract.json");
+        // The fixture commit has no contract file.
+        assert_eq!(
+            contract_at_base(&root, "HEAD", contract),
+            BlobPresence::Absent
+        );
+        std::fs::write(root.join(contract), "{}").unwrap();
+        assert!(commit_all(&root, "add contract"));
+        let sha = git_stdout(&root, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(
+            contract_at_base(&root, &sha, contract),
+            BlobPresence::Present
+        );
+        // No repository: a git failure is Unreadable, never Absent (which
+        // would falsely claim first introduction).
+        let non_repo = tempfile::tempdir().unwrap();
+        assert_eq!(
+            contract_at_base(non_repo.path(), &sha, contract),
+            BlobPresence::Unreadable
         );
     }
 

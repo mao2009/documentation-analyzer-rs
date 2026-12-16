@@ -107,6 +107,9 @@ pub struct AnalyzeOptions {
     /// Path the trusted contract was loaded from, recorded verbatim in the
     /// verification report (never inferred from git).
     pub trusted_contract_path: Option<PathBuf>,
+    /// Contract path as given on the command line (relative to `root` by
+    /// default). Used to query the same file at the base revision.
+    pub contract_path: Option<PathBuf>,
 }
 
 /// Full analysis result.
@@ -296,10 +299,14 @@ pub fn analyze(
     };
     let contract_at_base = match &resolved_base_sha {
         Some(sha) => {
-            if git::contract_at_base(root, sha) {
-                verification::ContractAtBase::Present
-            } else {
-                verification::ContractAtBase::Absent
+            let contract_path = options
+                .contract_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("documentation.contract.json"));
+            match git::contract_at_base(root, sha, &contract_path) {
+                git::BlobPresence::Present => verification::ContractAtBase::Present,
+                git::BlobPresence::Absent => verification::ContractAtBase::Absent,
+                git::BlobPresence::Unreadable => verification::ContractAtBase::Unreadable,
             }
         }
         None => verification::ContractAtBase::NotChecked,

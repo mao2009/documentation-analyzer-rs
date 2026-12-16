@@ -353,7 +353,151 @@ fn invalid_trusted_contract_emits_error_envelope() {
     assert_eq!(tc["state"], "error");
     assert_eq!(tc["result"], "not-evaluated");
     assert_eq!(tc["reason"], "base-contract-invalid");
-    assert_eq!(r["verification"]["base"]["contractAtBase"], "invalid");
+    // F1: contractAtBase comes from the base query, not the trusted file's
+    // load error. The base contract is valid even though the trusted copy is
+    // not.
+    assert_eq!(r["verification"]["base"]["contractAtBase"], "present");
+
+    // F1: with no --base nothing can be claimed about the base contract.
+    let out = check(
+        root,
+        &[
+            "--trusted-contract",
+            trusted.to_str().unwrap(),
+            "--format",
+            "json-report",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let r = report(&out);
+    assert_eq!(r["verification"]["outcome"], "error");
+    assert_eq!(r["verification"]["base"]["requested"], false);
+    assert_eq!(
+        r["verification"]["base"]["resolvedSha"],
+        serde_json::Value::Null
+    );
+    assert_eq!(r["verification"]["base"]["contractAtBase"], "not-checked");
+    assert_eq!(
+        check_entry(&r, "trusted-contract")["reason"],
+        "base-contract-invalid"
+    );
+}
+
+/// F2: the base query uses --contract, not a hardcoded default path.
+#[test]
+fn custom_contract_path_is_queried_at_base() {
+    require_git();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    init_repo(root);
+    write(root, "contracts/doc.json", CONTRACT);
+    write(root, "docs/a.md", "# A\n\nvalid\n");
+    commit_all(root, "base with custom contract");
+    let trusted = root.join("contracts/doc.json");
+
+    let out = check(
+        root,
+        &[
+            "--contract",
+            "contracts/doc.json",
+            "--base",
+            "HEAD",
+            "--trusted-contract",
+            trusted.to_str().unwrap(),
+            "--format",
+            "json-report",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let r = report(&out);
+    assert_eq!(r["verification"]["outcome"], "pass");
+    assert_eq!(r["verification"]["base"]["contractAtBase"], "present");
+    let tc = check_entry(&r, "trusted-contract");
+    assert_eq!(tc["state"], "executed");
+    assert_eq!(tc["result"], "pass");
+    assert!(tc["required"].as_bool().unwrap());
+}
+
+/// F5: an invalid candidate contract exits 2 but still emits an error
+/// envelope when json-report is selected.
+#[test]
+fn invalid_candidate_contract_emits_error_envelope() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(dir.path(), "documentation.contract.json", "{not json");
+    let out = check(dir.path(), &["--format", "json-report"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("invalid contract"),
+        "stderr must explain the failure: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r = report(&out);
+    assert_eq!(r["verification"]["outcome"], "error");
+    let wt = check_entry(&r, "worktree");
+    assert_eq!(wt["state"], "error");
+    assert_eq!(wt["result"], "not-evaluated");
+    assert_eq!(wt["reason"], "analysis-error");
+    assert_eq!(r["verification"]["base"]["contractAtBase"], "not-checked");
+    assert_eq!(r["diagnostics"].as_array().unwrap().len(), 0);
+}
+
+/// F6: a passing trusted-contract check without a base is not a full pass.
+#[test]
+fn trusted_without_base_is_worktree_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(dir.path(), "documentation.contract.json", CONTRACT);
+    write(dir.path(), "docs/a.md", "# A\n\nvalid\n");
+    let trusted = dir.path().join("documentation.contract.json");
+    let out = check(
+        dir.path(),
+        &[
+            "--trusted-contract",
+            trusted.to_str().unwrap(),
+            "--format",
+            "json-report",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let r = report(&out);
+    assert_eq!(r["verification"]["outcome"], "worktree-only");
+    let tc = check_entry(&r, "trusted-contract");
+    assert_eq!(tc["state"], "executed");
+    assert_eq!(tc["result"], "pass");
+    assert_eq!(r["verification"]["base"]["requested"], false);
+}
+
+/// F6: trusted passing while the contract is absent at base is not a full
+/// pass either (first introduction plus a caller-supplied check).
+#[test]
+fn trusted_with_absent_base_contract_is_worktree_only() {
+    require_git();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    init_repo(root);
+    write(root, "docs/a.md", "# A\n\nvalid\n");
+    commit_all(root, "base without contract");
+    write(root, "documentation.contract.json", CONTRACT);
+    let trusted = root.join("documentation.contract.json");
+
+    let out = check(
+        root,
+        &[
+            "--base",
+            "HEAD",
+            "--trusted-contract",
+            trusted.to_str().unwrap(),
+            "--format",
+            "json-report",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let r = report(&out);
+    assert_eq!(r["verification"]["outcome"], "worktree-only");
+    assert_eq!(r["verification"]["base"]["contractAtBase"], "absent");
+    let tc = check_entry(&r, "trusted-contract");
+    assert_eq!(tc["state"], "executed");
+    assert_eq!(tc["result"], "pass");
+    assert!(!tc["required"].as_bool().unwrap());
 }
 
 #[test]

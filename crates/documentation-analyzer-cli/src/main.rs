@@ -74,7 +74,8 @@ struct CheckArgs {
     base: Option<String>,
     #[arg(long)]
     head: Option<String>,
-    /// Output format: text (human-readable) or json (pretty-printed diagnostics array).
+    /// Output format: text (human-readable), json (pretty-printed
+    /// diagnostics array), or json-report (verification-coverage envelope).
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
     #[arg(long, default_value = "false")]
@@ -196,8 +197,22 @@ fn cmd_validate(args: ValidateArgs) -> Result<()> {
 
 fn cmd_check(args: CheckArgs) -> Result<bool> {
     let path = contract_path(&args.root, &args.contract);
-    let contract = documentation_contract::load_contract(&path)
-        .with_context(|| format!("invalid contract {}", path.display()))?;
+    let contract = match documentation_contract::load_contract(&path) {
+        Ok(c) => c,
+        Err(e) => {
+            if args.format == OutputFormat::JsonReport {
+                let report = candidate_contract_error_report(
+                    &args.root,
+                    args.base.as_deref(),
+                    &args.contract,
+                    &args.trusted_contract,
+                    &e,
+                )?;
+                println!("{}", report.to_json_pretty()?);
+            }
+            return Err(e).with_context(|| format!("invalid contract {}", path.display()));
+        }
+    };
     let trusted = match &args.trusted_contract {
         Some(p) => match documentation_contract::load_contract(p) {
             Ok(c) => Some(c),
@@ -206,6 +221,7 @@ fn cmd_check(args: CheckArgs) -> Result<bool> {
                     let report = trusted_contract_error_report(
                         &args.root,
                         args.base.as_deref(),
+                        &args.contract,
                         &args.trusted_contract,
                         &e,
                     )?;
@@ -222,6 +238,7 @@ fn cmd_check(args: CheckArgs) -> Result<bool> {
         head: args.head.clone(),
         trusted_contract: trusted,
         trusted_contract_path: args.trusted_contract.clone(),
+        contract_path: Some(args.contract.clone()),
     };
     let result = match documentation_analyzer::analyze(&args.root, &contract, &options) {
         Ok(r) => r,
@@ -230,6 +247,7 @@ fn cmd_check(args: CheckArgs) -> Result<bool> {
                 let report = analysis_error_report(
                     &args.root,
                     args.base.as_deref(),
+                    &args.contract,
                     &args.trusted_contract,
                     &e,
                 )?;
@@ -271,19 +289,24 @@ fn cmd_check(args: CheckArgs) -> Result<bool> {
     ))
 }
 
-/// Base facts for an error envelope: resolve read-only when a base was
-/// requested, and never invent a contract state.
-fn base_status_for(root: &Path, base: Option<&str>) -> BaseStatus {
+/// Base facts for an envelope: resolve read-only when a base was
+/// requested, and query the same contract path at that base. `contractAtBase`
+/// reflects only that query -- never the trusted file's load result.
+fn base_status_for(root: &Path, base: Option<&str>, contract: &Path) -> BaseStatus {
     match base {
         None => BaseStatus::not_requested(),
         Some(b) => {
             let resolved_sha = documentation_analyzer::git::resolve_base(root, b).ok();
             let contract_at_base = match &resolved_sha {
                 Some(sha) => {
-                    if documentation_analyzer::git::contract_at_base(root, sha) {
-                        ContractAtBase::Present
-                    } else {
-                        ContractAtBase::Absent
+                    match documentation_analyzer::git::contract_at_base(root, sha, contract) {
+                        documentation_analyzer::git::BlobPresence::Present => {
+                            ContractAtBase::Present
+                        }
+                        documentation_analyzer::git::BlobPresence::Absent => ContractAtBase::Absent,
+                        documentation_analyzer::git::BlobPresence::Unreadable => {
+                            ContractAtBase::Unreadable
+                        }
                     }
                 }
                 None => ContractAtBase::NotChecked,
@@ -301,27 +324,8 @@ fn trusted_status(trusted: &Option<PathBuf>) -> TrustedContractStatus {
     TrustedContractStatus::caller_supplied(trusted.as_ref().map(|p| p.display().to_string()))
 }
 
-/// Exit-2 envelope for an unloadable trusted contract. The trusted file is
-/// the caller's copy of the base contract, so its load failure is reported
-/// as `contractAtBase: invalid|unreadable`; the stderr message and exit code
-/// are unchanged.
-fn trusted_contract_error_report(
-    root: &Path,
-    base: Option<&str>,
-    trusted: &Option<PathBuf>,
-    err: &documentation_contract::ContractError,
-) -> Result<VerificationReport> {
-    let resolved_sha = base.and_then(|b| documentation_analyzer::git::resolve_base(root, b).ok());
-    let contract_at_base = match err {
-        documentation_contract::ContractError::Read { .. } => ContractAtBase::Unreadable,
-        _ => ContractAtBase::Invalid,
-    };
-    let base_status = BaseStatus {
-        requested: base.is_some(),
-        resolved_sha,
-        contract_at_base,
-    };
-    let base_diff = if base_status.requested {
+fn base_diff_check(base_status: &BaseStatus) -> Check {
+    if base_status.requested {
         Check::unevaluated_without_reason(CheckId::BaseDiff, true, CheckState::Skipped)
     } else {
         Check::unevaluated(
@@ -330,10 +334,24 @@ fn trusted_contract_error_report(
             CheckState::Skipped,
             CheckReason::NoBaseRequested,
         )
-    };
+    }
+}
+
+/// Exit-2 envelope for an unloadable trusted contract. The trusted-file load
+/// failure lives only in the trusted-contract check (`base-contract-invalid`);
+/// `base.contractAtBase` is the independent base query. The stderr message
+/// and exit code are unchanged.
+fn trusted_contract_error_report(
+    root: &Path,
+    base: Option<&str>,
+    contract: &Path,
+    trusted: &Option<PathBuf>,
+    err: &documentation_contract::ContractError,
+) -> Result<VerificationReport> {
+    let base_status = base_status_for(root, base, contract);
     let checks = vec![
         Check::unevaluated_without_reason(CheckId::Worktree, true, CheckState::Skipped),
-        base_diff,
+        base_diff_check(&base_status),
         Check::unevaluated(
             CheckId::TrustedContract,
             false,
@@ -346,15 +364,52 @@ fn trusted_contract_error_report(
     Ok(VerificationReport::new(verification, Vec::new()))
 }
 
+/// Exit-2 envelope for an unloadable candidate contract when `json-report`
+/// is selected: no target/pass envelope is ever emitted on this path.
+fn candidate_contract_error_report(
+    root: &Path,
+    base: Option<&str>,
+    contract: &Path,
+    trusted: &Option<PathBuf>,
+    err: &documentation_contract::ContractError,
+) -> Result<VerificationReport> {
+    let base_status = base_status_for(root, base, contract);
+    let trusted_check = match trusted {
+        Some(_) => {
+            Check::unevaluated_without_reason(CheckId::TrustedContract, false, CheckState::Skipped)
+        }
+        None => Check::unevaluated(
+            CheckId::TrustedContract,
+            false,
+            CheckState::Skipped,
+            CheckReason::TrustedContractNotProvided,
+        ),
+    };
+    let checks = vec![
+        Check::unevaluated(
+            CheckId::Worktree,
+            true,
+            CheckState::Error,
+            CheckReason::AnalysisError,
+        )
+        .with_detail(err.to_string()),
+        base_diff_check(&base_status),
+        trusted_check,
+    ];
+    let verification = Verification::new(checks, base_status, trusted_status(trusted), &[], false);
+    Ok(VerificationReport::new(verification, Vec::new()))
+}
+
 /// Exit-2 envelope for a fatal analysis error when `json-report` is
 /// selected. No target/pass envelope is ever emitted on this path.
 fn analysis_error_report(
     root: &Path,
     base: Option<&str>,
+    contract: &Path,
     trusted: &Option<PathBuf>,
     err: &anyhow::Error,
 ) -> Result<VerificationReport> {
-    let base_status = base_status_for(root, base);
+    let base_status = base_status_for(root, base, contract);
     let base_diff = if base_status.requested {
         Check::unevaluated(
             CheckId::BaseDiff,

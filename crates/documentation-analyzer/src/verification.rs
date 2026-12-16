@@ -227,7 +227,7 @@ impl Verification {
         diagnostics: &[Diagnostic],
         strict: bool,
     ) -> Self {
-        let outcome = derive_outcome(&checks, diagnostics, strict);
+        let outcome = derive_outcome(&checks, &base, diagnostics, strict);
         Self {
             outcome,
             checks,
@@ -255,18 +255,30 @@ impl Verification {
 
 /// Outcome derivation shared by every producer:
 ///
-/// - `error` when a fatal check (invalid base contract / analysis failure)
+/// - `error` only for exit-2 paths: a fatal check (invalid caller-supplied
+///   contract, or an analysis abort represented by the worktree check)
 ///   could not run to a verdict;
-/// - `fail` when an executed check failed or any diagnostic fails the gate;
-/// - `pass` only when trusted-contract verification executed and passed;
+/// - `fail` when an executed check failed or any diagnostic fails the gate
+///   (a base-diff execution failure keeps `reason` but is `fail`, matching
+///   its DOC102 exit code 1);
+/// - `pass` only when the base was requested and resolved, a contract exists
+///   at that base, and trusted-contract verification executed and passed;
 /// - `worktree-only` otherwise (worktree verified, wider verification not).
-fn derive_outcome(checks: &[Check], diagnostics: &[Diagnostic], strict: bool) -> Outcome {
+fn derive_outcome(
+    checks: &[Check],
+    base: &BaseStatus,
+    diagnostics: &[Diagnostic],
+    strict: bool,
+) -> Outcome {
     let fatal = checks.iter().any(|c| {
         c.state == CheckState::Error
-            && matches!(
-                c.reason,
-                Some(CheckReason::BaseContractInvalid | CheckReason::AnalysisError)
-            )
+            && match c.reason {
+                Some(CheckReason::BaseContractInvalid) => true,
+                // Only a worktree-check abort is fatal; a base-diff git
+                // failure is reported as DOC102 and exits 1.
+                Some(CheckReason::AnalysisError) => c.id == CheckId::Worktree,
+                _ => false,
+            }
     });
     if fatal {
         return Outcome::Error;
@@ -285,7 +297,10 @@ fn derive_outcome(checks: &[Check], diagnostics: &[Diagnostic], strict: bool) ->
             && c.state == CheckState::Executed
             && c.result == CheckResult::Pass
     });
-    if trusted_passed {
+    let base_ready = base.requested
+        && base.resolved_sha.is_some()
+        && base.contract_at_base == ContractAtBase::Present;
+    if trusted_passed && base_ready {
         Outcome::Pass
     } else {
         Outcome::WorktreeOnly
@@ -405,10 +420,32 @@ mod tests {
         assert_eq!(v.outcome, Outcome::WorktreeOnly);
         assert!(v.validate().is_ok());
 
+        // F6: trusted passed but no base was requested -> not a full pass.
         let tc_pass = Check::executed(CheckId::TrustedContract, true, CheckResult::Pass);
         let v = Verification::new(
-            base_checks(tc_pass),
+            base_checks(tc_pass.clone()),
             BaseStatus::not_requested(),
+            TrustedContractStatus::caller_supplied(None),
+            &[],
+            false,
+        );
+        assert_eq!(v.outcome, Outcome::WorktreeOnly);
+
+        // F6: base resolved but no contract at base -> not a full pass.
+        let v = Verification::new(
+            base_checks(tc_pass.clone()),
+            BaseStatus::requested(Some("deadbeef".to_string()), ContractAtBase::Absent),
+            TrustedContractStatus::caller_supplied(None),
+            &[],
+            false,
+        );
+        assert_eq!(v.outcome, Outcome::WorktreeOnly);
+
+        // Full pass needs base requested+resolved, contract present, and a
+        // passing trusted-contract check.
+        let v = Verification::new(
+            base_checks(tc_pass),
+            BaseStatus::requested(Some("deadbeef".to_string()), ContractAtBase::Present),
             TrustedContractStatus::caller_supplied(None),
             &[],
             false,
@@ -421,6 +458,32 @@ mod tests {
             BaseStatus::not_requested(),
             TrustedContractStatus::caller_supplied(None),
             &[diag("DOC202")],
+            false,
+        );
+        assert_eq!(v.outcome, Outcome::Fail);
+
+        // F3: a base-diff git failure is DOC102/exit 1, so it must be Fail,
+        // never Error (Error is reserved for exit-2 envelopes).
+        let base_failed = vec![
+            Check::executed(CheckId::Worktree, true, CheckResult::Pass),
+            Check::unevaluated(
+                CheckId::BaseDiff,
+                true,
+                CheckState::Error,
+                CheckReason::AnalysisError,
+            ),
+            Check::unevaluated(
+                CheckId::TrustedContract,
+                false,
+                CheckState::Skipped,
+                CheckReason::TrustedContractNotProvided,
+            ),
+        ];
+        let v = Verification::new(
+            base_failed,
+            BaseStatus::requested(Some("deadbeef".to_string()), ContractAtBase::NotChecked),
+            TrustedContractStatus::caller_supplied(None),
+            &[diag("DOC102")],
             false,
         );
         assert_eq!(v.outcome, Outcome::Fail);

@@ -39,16 +39,25 @@ Add an opt-in `--format json-report` that emits a versioned envelope:
 
 `state` is `executed | skipped | not-applicable | error`; `result` is
 `pass | fail | not-evaluated`. A check that did not execute can never carry
-`pass`. `outcome` is `pass` only when trusted-contract verification executed
-and passed; `worktree-only` when the worktree passed but wider verification
-did not run; `fail` when an executed check failed or diagnostics fail the
-gate; `error` on exit-2 paths (the envelope is still emitted).
+`pass`. `outcome` is `pass` only when the base was requested and resolved, the
+contract exists at that base, and trusted-contract verification executed and
+passed; `worktree-only` when the worktree passed but those wider conditions
+did not hold; `fail` when an executed check failed or diagnostics fail the
+gate (a base-diff git failure keeps its reason but is `fail`, matching DOC102
+and exit 1); `error` only on exit-2 paths (the envelope is still emitted,
+including for an unloadable candidate contract).
 
-`base.contractAtBase` is derived with one read-only
-`git cat-file -e <sha>:documentation.contract.json` query and is
-`present | absent | unreadable | invalid | not-checked`. Trusted-contract
-provenance is always reported as `caller-supplied`; the report never claims
-it was read from the base revision.
+`base.contractAtBase` is derived only from the actual base query: one
+read-only `git cat-file -e <sha>:<contract path>` query, where the contract
+path is the `--contract` argument (not a hardcoded default). It is
+`present | absent | unreadable | not-checked` (`not-checked` when no base was
+requested or it could not be resolved; a git failure is `unreadable`, never
+`absent`). The `invalid` variant is reserved and not produced by this query.
+A trusted-file load failure is independent: it is reported on the
+trusted-contract check as `error` / `base-contract-invalid` and never changes
+`contractAtBase`. Trusted-contract provenance is always reported as
+`caller-supplied`; the report never claims it was read from the base
+revision.
 
 The legacy `text` and `json` formats and every exit code stay unchanged.
 
@@ -68,9 +77,10 @@ The legacy `text` and `json` formats and every exit code stay unchanged.
   inferring it from shell text.
 - `--format json-report` is a second JSON shape to keep stable; it is
   versioned by `schemaVersion`.
-- `contractAtBase` is presence-only: it says whether the base contract file
-  exists, not whether it is valid. An invalid base contract still surfaces
-  through the trusted-contract load path as `base-contract-invalid`.
+- `contractAtBase` is presence-only: it says whether the `--contract` file
+exists at the base, not whether it is valid. A trusted-file load failure is
+reported separately as trusted-contract `base-contract-invalid` and cannot
+rewrite the base facts.
 - First introduction (contract absent at base) is explicit:
   trusted-contract is `not-applicable` with reason `contract-first-introduced`
   and the outcome is `worktree-only`.
