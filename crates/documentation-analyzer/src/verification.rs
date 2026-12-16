@@ -191,12 +191,25 @@ pub enum TrustedContractSource {
     CallerSupplied,
 }
 
-/// Trusted-contract provenance. Today it is always caller-supplied; the
-/// report never claims it was read from the base revision.
+/// Whether the trusted contract is known to be the contract at the base.
+/// The tool compares the candidate against the file it was handed; it does
+/// not read the base contract to confirm they are the same (issue #3 owns
+/// base hardening). `not-verified` is therefore the only value this tool can
+/// honestly report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrustedContractCorrespondence {
+    NotVerified,
+}
+
+/// Trusted-contract provenance. Today it is always caller-supplied and its
+/// correspondence to the base contract is never verified; the report never
+/// claims it was read from the base revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrustedContractStatus {
     pub source: TrustedContractSource,
+    pub correspondence: TrustedContractCorrespondence,
     pub path: Option<String>,
 }
 
@@ -204,6 +217,7 @@ impl TrustedContractStatus {
     pub fn caller_supplied(path: Option<String>) -> Self {
         Self {
             source: TrustedContractSource::CallerSupplied,
+            correspondence: TrustedContractCorrespondence::NotVerified,
             path,
         }
     }
@@ -261,8 +275,11 @@ impl Verification {
 /// - `fail` when an executed check failed or any diagnostic fails the gate
 ///   (a base-diff execution failure keeps `reason` but is `fail`, matching
 ///   its DOC102 exit code 1);
-/// - `pass` only when the base was requested and resolved, a contract exists
-///   at that base, and trusted-contract verification executed and passed;
+/// - `pass` only for a complete verification: the base was requested and
+///   resolved, a contract exists at that base, and every check needed for
+///   that claim (worktree, base-diff, trusted-contract) executed and passed;
+///   any required check that is skipped / not-applicable / error / failed
+///   disqualifies it;
 /// - `worktree-only` otherwise (worktree verified, wider verification not).
 fn derive_outcome(
     checks: &[Check],
@@ -299,19 +316,52 @@ fn derive_outcome(
     if !crate::is_pass(diagnostics, strict) {
         return Outcome::Fail;
     }
-    let trusted_passed = checks.iter().any(|c| {
-        c.id == CheckId::TrustedContract
-            && c.state == CheckState::Executed
-            && c.result == CheckResult::Pass
-    });
-    let base_ready = base.requested
-        && base.resolved_sha.is_some()
-        && base.contract_at_base == ContractAtBase::Present;
-    if trusted_passed && base_ready {
+    if full_verification_pass(checks, base) {
         Outcome::Pass
     } else {
         Outcome::WorktreeOnly
     }
+}
+
+/// A full pass is a positive claim, so it must be earned by every check it
+/// depends on:
+///
+/// - the base facts were actually acquired (requested, resolved, contract
+///   present at that base);
+/// - every required check executed and passed -- a required check that is
+///   skipped, not-applicable, errored, or failed can never contribute to it;
+/// - the worktree, base-diff, and trusted-contract checks are all present and
+///   executed with a pass result (a missing check is not a pass).
+///
+/// First contract introduction stays worktree-only: the trusted check is
+/// not-applicable and the contract is absent at base, so `base_ready` is
+/// false and the officially allowed case is preserved without becoming a
+/// pass.
+fn full_verification_pass(checks: &[Check], base: &BaseStatus) -> bool {
+    let base_ready = base.requested
+        && base.resolved_sha.is_some()
+        && base.contract_at_base == ContractAtBase::Present;
+    if !base_ready {
+        return false;
+    }
+    let every_required_passed = checks
+        .iter()
+        .filter(|c| c.required)
+        .all(|c| c.state == CheckState::Executed && c.result == CheckResult::Pass);
+    if !every_required_passed {
+        return false;
+    }
+    [
+        CheckId::Worktree,
+        CheckId::BaseDiff,
+        CheckId::TrustedContract,
+    ]
+    .iter()
+    .all(|id| {
+        checks.iter().any(|c| {
+            c.id == *id && c.state == CheckState::Executed && c.result == CheckResult::Pass
+        })
+    })
 }
 
 /// The complete `json-report` envelope.
@@ -448,10 +498,14 @@ mod tests {
         );
         assert_eq!(v.outcome, Outcome::WorktreeOnly);
 
-        // Full pass needs base requested+resolved, contract present, and a
-        // passing trusted-contract check.
+        // Full pass needs base requested+resolved, contract present, and
+        // worktree, base-diff, trusted-contract all executed and passing.
         let v = Verification::new(
-            base_checks(tc_pass),
+            vec![
+                Check::executed(CheckId::Worktree, true, CheckResult::Pass),
+                Check::executed(CheckId::BaseDiff, true, CheckResult::Pass),
+                tc_pass,
+            ],
             BaseStatus::requested(Some("deadbeef".to_string()), ContractAtBase::Present),
             TrustedContractStatus::caller_supplied(None),
             &[],
@@ -538,6 +592,123 @@ mod tests {
         assert!(v.validate().is_ok());
     }
 
+    /// R6: a required check that did not execute must disqualify a full
+    /// pass, even when the base facts are complete and the trusted check
+    /// would otherwise look sufficient.
+    #[test]
+    fn required_unevaluated_check_never_yields_pass() {
+        for (state, reason) in [
+            (CheckState::Skipped, CheckReason::TrustedContractNotProvided),
+            (
+                CheckState::NotApplicable,
+                CheckReason::ContractFirstIntroduced,
+            ),
+            (CheckState::Error, CheckReason::AnalysisError),
+        ] {
+            let checks = vec![
+                Check::executed(CheckId::Worktree, true, CheckResult::Pass),
+                Check::executed(CheckId::BaseDiff, true, CheckResult::Pass),
+                Check::unevaluated(CheckId::TrustedContract, true, state, reason),
+            ];
+            let v = Verification::new(
+                checks,
+                BaseStatus::requested(Some("deadbeef".to_string()), ContractAtBase::Present),
+                TrustedContractStatus::caller_supplied(None),
+                &[],
+                false,
+            );
+            assert_ne!(v.outcome, Outcome::Pass, "state={state:?} must not pass");
+            match state {
+                CheckState::Error => assert_eq!(v.outcome, Outcome::Fail),
+                _ => assert_eq!(v.outcome, Outcome::WorktreeOnly),
+            }
+            assert!(v.validate().is_ok());
+        }
+    }
+
+    /// R6: a required base-diff check that is skipped cannot be papered over
+    /// by a passing trusted check and complete base facts.
+    #[test]
+    fn skipped_required_base_diff_never_yields_pass() {
+        let checks = vec![
+            Check::executed(CheckId::Worktree, true, CheckResult::Pass),
+            Check::unevaluated(
+                CheckId::BaseDiff,
+                true,
+                CheckState::Skipped,
+                CheckReason::NoBaseRequested,
+            ),
+            Check::executed(CheckId::TrustedContract, true, CheckResult::Pass),
+        ];
+        let v = Verification::new(
+            checks,
+            BaseStatus::requested(Some("deadbeef".to_string()), ContractAtBase::Present),
+            TrustedContractStatus::caller_supplied(None),
+            &[],
+            false,
+        );
+        assert_eq!(v.outcome, Outcome::WorktreeOnly);
+    }
+
+    /// R6: a check missing from the list is not an executed pass.
+    #[test]
+    fn missing_check_never_yields_pass() {
+        let checks = vec![
+            Check::executed(CheckId::Worktree, true, CheckResult::Pass),
+            Check::executed(CheckId::TrustedContract, true, CheckResult::Pass),
+        ];
+        let v = Verification::new(
+            checks,
+            BaseStatus::requested(Some("deadbeef".to_string()), ContractAtBase::Present),
+            TrustedContractStatus::caller_supplied(None),
+            &[],
+            false,
+        );
+        assert_eq!(v.outcome, Outcome::WorktreeOnly);
+    }
+
+    /// R6: the genuine full-verification combination still passes.
+    #[test]
+    fn genuine_full_verification_passes() {
+        let checks = vec![
+            Check::executed(CheckId::Worktree, true, CheckResult::Pass),
+            Check::executed(CheckId::BaseDiff, true, CheckResult::Pass),
+            Check::executed(CheckId::TrustedContract, true, CheckResult::Pass),
+        ];
+        let v = Verification::new(
+            checks,
+            BaseStatus::requested(Some("deadbeef".to_string()), ContractAtBase::Present),
+            TrustedContractStatus::caller_supplied(Some("trusted.json".to_string())),
+            &[],
+            false,
+        );
+        assert_eq!(v.outcome, Outcome::Pass);
+    }
+
+    /// R6: first contract introduction keeps its official worktree-only
+    /// outcome (not-applicable trusted check, contract absent at base).
+    #[test]
+    fn first_introduction_stays_worktree_only() {
+        let checks = vec![
+            Check::executed(CheckId::Worktree, true, CheckResult::Pass),
+            Check::executed(CheckId::BaseDiff, true, CheckResult::Pass),
+            Check::unevaluated(
+                CheckId::TrustedContract,
+                false,
+                CheckState::NotApplicable,
+                CheckReason::ContractFirstIntroduced,
+            ),
+        ];
+        let v = Verification::new(
+            checks,
+            BaseStatus::requested(Some("deadbeef".to_string()), ContractAtBase::Absent),
+            TrustedContractStatus::caller_supplied(None),
+            &[],
+            false,
+        );
+        assert_eq!(v.outcome, Outcome::WorktreeOnly);
+    }
+
     #[test]
     fn report_serialization_is_stable_and_versioned() {
         let tc = Check::unevaluated(
@@ -561,5 +732,9 @@ mod tests {
         assert!(first.contains("\"schemaVersion\": 1"));
         assert!(first.contains("\"contractAtBase\": \"absent\""));
         assert!(first.contains("\"outcome\": \"worktree-only\""));
+        // R5: the trusted contract's provenance is caller-supplied and its
+        // correspondence to the base contract is explicitly not verified.
+        assert!(first.contains("\"source\": \"caller-supplied\""));
+        assert!(first.contains("\"correspondence\": \"not-verified\""));
     }
 }

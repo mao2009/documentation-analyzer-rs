@@ -174,6 +174,10 @@ fn no_base_no_trusted_is_worktree_only() {
         "caller-supplied"
     );
     assert_eq!(
+        r["verification"]["trustedContract"]["correspondence"], "not-verified",
+        "the tool never verifies the trusted file matches the base contract"
+    );
+    assert_eq!(
         r["verification"]["trustedContract"]["path"],
         serde_json::Value::Null
     );
@@ -239,6 +243,10 @@ fn base_contract_present_and_trusted_passes() {
         r["verification"]["base"]["resolvedSha"],
         head_sha(root).as_str()
     );
+    assert_eq!(
+        r["verification"]["trustedContract"]["correspondence"],
+        "not-verified"
+    );
 }
 
 #[test]
@@ -280,6 +288,10 @@ fn relaxed_trusted_contract_fails() {
     let tc = check_entry(&r, "trusted-contract");
     assert_eq!(tc["state"], "executed");
     assert_eq!(tc["result"], "fail");
+    assert_eq!(
+        r["verification"]["trustedContract"]["correspondence"],
+        "not-verified"
+    );
     assert!(
         r["diagnostics"]
             .as_array()
@@ -561,4 +573,157 @@ fn json_report_is_deterministic() {
     let first = check(dir.path(), &["--format", "json-report"]);
     let second = check(dir.path(), &["--format", "json-report"]);
     assert_eq!(first.stdout, second.stdout, "output must be byte-stable");
+}
+
+/// R6: with the contract present at base but no trusted contract, the
+/// trusted-contract check is required and skipped. That must never produce a
+/// full pass, even though worktree and base-diff checks passed.
+#[test]
+fn required_trusted_skipped_is_worktree_only() {
+    require_git();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    init_repo(root);
+    write(root, "documentation.contract.json", CONTRACT);
+    write(root, "docs/a.md", "# A\n\nvalid\n");
+    commit_all(root, "base with contract");
+
+    let out = check(root, &["--base", "HEAD", "--format", "json-report"]);
+    assert_eq!(out.status.code(), Some(0));
+    let r = report(&out);
+    assert_eq!(r["verification"]["outcome"], "worktree-only");
+    assert_eq!(r["verification"]["base"]["contractAtBase"], "present");
+    let wt = check_entry(&r, "worktree");
+    assert_eq!(wt["state"], "executed");
+    assert_eq!(wt["result"], "pass");
+    let bd = check_entry(&r, "base-diff");
+    assert_eq!(bd["state"], "executed");
+    assert_eq!(bd["result"], "pass");
+    let tc = check_entry(&r, "trusted-contract");
+    assert_eq!(tc["state"], "skipped");
+    assert_eq!(tc["result"], "not-evaluated");
+    assert!(
+        tc["required"].as_bool().unwrap(),
+        "contract exists at base, so the skipped trusted check is required"
+    );
+}
+
+/// R5: an older trusted contract (candidate is stricter) passes the
+/// comparison, but the report still records that correspondence with the base
+/// contract was not verified.
+#[test]
+fn old_contract_as_trusted_passes_without_correspondence_claim() {
+    require_git();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    init_repo(root);
+    write(root, "documentation.contract.json", CONTRACT);
+    write(root, "docs/a.md", "# A\n\nvalid\n");
+    commit_all(root, "base with older contract");
+    // Candidate is stricter than the trusted (older) contract.
+    write(
+        root,
+        "documentation.contract.json",
+        r#"{
+          "schemaVersion": 1,
+          "documentTypes": [{
+            "name": "guide", "paths": ["docs/*.md"],
+            "requiredSections": ["Context"],
+            "uniqueIds": false, "allowEmptySections": true
+          }],
+          "changeRequirements": []
+        }"#,
+    );
+    write(root, "docs/a.md", "# A\n\n## Context\n\nvalid\n");
+    write(root, "trusted.json", CONTRACT);
+
+    let trusted = root.join("trusted.json");
+    let out = check(
+        root,
+        &[
+            "--base",
+            "HEAD",
+            "--trusted-contract",
+            trusted.to_str().unwrap(),
+            "--format",
+            "json-report",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let r = report(&out);
+    assert_eq!(r["verification"]["outcome"], "pass");
+    let tc = check_entry(&r, "trusted-contract");
+    assert_eq!(tc["state"], "executed");
+    assert_eq!(tc["result"], "pass");
+    assert_eq!(
+        r["verification"]["trustedContract"]["correspondence"], "not-verified",
+        "a passing comparison does not prove the trusted file is the base contract"
+    );
+}
+
+/// R5: a different trusted contract that drops a documentType is flagged
+/// DOC201 and fails the trusted check; correspondence stays unverified.
+#[test]
+fn different_contract_as_trusted_reports_doc201() {
+    require_git();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    init_repo(root);
+    write(root, "documentation.contract.json", CONTRACT);
+    write(root, "docs/a.md", "# A\n\nvalid\n");
+    commit_all(root, "base with contract");
+    write(
+        root,
+        "trusted.json",
+        r#"{
+          "schemaVersion": 1,
+          "documentTypes": [
+            {"name": "guide", "paths": ["docs/*.md"], "uniqueIds": false, "allowEmptySections": true},
+            {"name": "adr", "paths": ["docs/adr/*.md"], "uniqueIds": true, "allowEmptySections": true}
+          ],
+          "changeRequirements": []
+        }"#,
+    );
+
+    let trusted = root.join("trusted.json");
+    let out = check(
+        root,
+        &[
+            "--base",
+            "HEAD",
+            "--trusted-contract",
+            trusted.to_str().unwrap(),
+            "--format",
+            "json-report",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let r = report(&out);
+    assert_eq!(r["verification"]["outcome"], "fail");
+    let tc = check_entry(&r, "trusted-contract");
+    assert_eq!(tc["state"], "executed");
+    assert_eq!(tc["result"], "fail");
+    assert_eq!(
+        r["verification"]["trustedContract"]["correspondence"],
+        "not-verified"
+    );
+    assert!(
+        r["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == "DOC201"),
+        "expected DOC201: {r}"
+    );
+}
+
+/// Legacy `text` output stays unchanged by the coverage model.
+#[test]
+fn legacy_text_format_is_unchanged() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(dir.path(), "documentation.contract.json", CONTRACT);
+    write(dir.path(), "docs/a.md", "# A\n\nvalid\n");
+    let out = check(dir.path(), &["--format", "text"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "OK: no diagnostics\n");
 }

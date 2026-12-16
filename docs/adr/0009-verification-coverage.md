@@ -31,7 +31,7 @@ Add an opt-in `--format json-report` that emits a versioned envelope:
       {"id": "trusted-contract", "required": true, "state": "executed", "result": "pass", "reason": null}
     ],
     "base": {"requested": true, "resolvedSha": "<sha>", "contractAtBase": "present"},
-    "trustedContract": {"source": "caller-supplied", "path": "trusted.json"}
+    "trustedContract": {"source": "caller-supplied", "correspondence": "not-verified", "path": "trusted.json"}
   },
   "diagnostics": []
 }
@@ -39,13 +39,15 @@ Add an opt-in `--format json-report` that emits a versioned envelope:
 
 `state` is `executed | skipped | not-applicable | error`; `result` is
 `pass | fail | not-evaluated`. A check that did not execute can never carry
-`pass`. `outcome` is `pass` only when the base was requested and resolved, the
-contract exists at that base, and trusted-contract verification executed and
-passed; `worktree-only` when the worktree passed but those wider conditions
-did not hold; `fail` when an executed check failed or diagnostics fail the
-gate (a base-diff git failure keeps its reason but is `fail`, matching DOC102
-and exit 1); `error` only on exit-2 paths (the envelope is still emitted,
-including for an unloadable candidate contract).
+`pass`. `outcome` is `pass` only for a complete verification: the base was
+requested and resolved, the contract exists at that base, and every check
+needed for that claim -- worktree, base-diff, and trusted-contract -- executed
+and passed, with no required check skipped, not-applicable, errored, or
+failed. A missing check is not a pass. `worktree-only` when the worktree
+passed but those wider conditions did not hold; `fail` when an executed check
+failed or diagnostics fail the gate (a base-diff git failure keeps its reason
+but is `fail`, matching DOC102 and exit 1); `error` only on exit-2 paths (the
+envelope is still emitted, including for an unloadable candidate contract).
 
 `base.contractAtBase` is derived only from the actual base query: one
 read-only `git cat-file -e <sha>:<contract path>` query, where the contract
@@ -56,8 +58,14 @@ requested or it could not be resolved; a git failure is `unreadable`, never
 A trusted-file load failure is independent: it is reported on the
 trusted-contract check as `error` / `base-contract-invalid` and never changes
 `contractAtBase`. Trusted-contract provenance is always reported as
-`caller-supplied`; the report never claims it was read from the base
-revision.
+`caller-supplied` with `correspondence: not-verified`: `--trusted-contract` is
+a caller-supplied path, and this tool compares the candidate against that
+file without reading the contract at `--base` to confirm they are the same.
+The report therefore never claims the trusted file corresponds to the base
+contract; verifying that correspondence (and hardening base resolution) is
+issue #3. A passing trusted-contract check means only "the candidate is not
+more permissive than the file that was supplied", not "the supplied file is
+the base contract".
 
 The legacy `text` and `json` formats and every exit code stay unchanged.
 
@@ -84,3 +92,6 @@ rewrite the base facts.
 - First introduction (contract absent at base) is explicit:
   trusted-contract is `not-applicable` with reason `contract-first-introduced`
   and the outcome is `worktree-only`.
+- `correspondence: not-verified` is a truthful limit, not a guarantee: CI must
+  still derive `--trusted-contract` from the same base it passes as `--base`.
+  Issue #3 owns verifying that correspondence.
