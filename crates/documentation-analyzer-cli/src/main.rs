@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
+use documentation_analyzer::verification::{
+    BaseStatus, Check, CheckId, CheckReason, CheckState, ContractAtBase, TrustedContractStatus,
+    Verification, VerificationReport,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -55,6 +59,9 @@ struct InitArgs {
 enum OutputFormat {
     Text,
     Json,
+    /// Structured verification-coverage envelope (opt-in; `text` and
+    /// `json` keep their exact output and exit codes).
+    JsonReport,
 }
 
 #[derive(Debug, Args)]
@@ -67,7 +74,8 @@ struct CheckArgs {
     base: Option<String>,
     #[arg(long)]
     head: Option<String>,
-    /// Output format: text (human-readable) or json (pretty-printed diagnostics array).
+    /// Output format: text (human-readable), json (pretty-printed
+    /// diagnostics array), or json-report (verification-coverage envelope).
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
     #[arg(long, default_value = "false")]
@@ -189,13 +197,39 @@ fn cmd_validate(args: ValidateArgs) -> Result<()> {
 
 fn cmd_check(args: CheckArgs) -> Result<bool> {
     let path = contract_path(&args.root, &args.contract);
-    let contract = documentation_contract::load_contract(&path)
-        .with_context(|| format!("invalid contract {}", path.display()))?;
+    let contract = match documentation_contract::load_contract(&path) {
+        Ok(c) => c,
+        Err(e) => {
+            if args.format == OutputFormat::JsonReport {
+                let report = candidate_contract_error_report(
+                    &args.root,
+                    args.base.as_deref(),
+                    &args.contract,
+                    &args.trusted_contract,
+                    &e,
+                )?;
+                println!("{}", report.to_json_pretty()?);
+            }
+            return Err(e).with_context(|| format!("invalid contract {}", path.display()));
+        }
+    };
     let trusted = match &args.trusted_contract {
-        Some(p) => Some(
-            documentation_contract::load_contract(p)
-                .with_context(|| format!("invalid trusted contract {}", p.display()))?,
-        ),
+        Some(p) => match documentation_contract::load_contract(p) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                if args.format == OutputFormat::JsonReport {
+                    let report = trusted_contract_error_report(
+                        &args.root,
+                        args.base.as_deref(),
+                        &args.contract,
+                        &args.trusted_contract,
+                        &e,
+                    )?;
+                    println!("{}", report.to_json_pretty()?);
+                }
+                return Err(e).with_context(|| format!("invalid trusted contract {}", p.display()));
+            }
+        },
         None => None,
     };
     let options = documentation_analyzer::AnalyzeOptions {
@@ -203,11 +237,33 @@ fn cmd_check(args: CheckArgs) -> Result<bool> {
         base: args.base.clone(),
         head: args.head.clone(),
         trusted_contract: trusted,
+        trusted_contract_path: args.trusted_contract.clone(),
+        contract_path: Some(args.contract.clone()),
     };
-    let result = documentation_analyzer::analyze(&args.root, &contract, &options)?;
+    let result = match documentation_analyzer::analyze(&args.root, &contract, &options) {
+        Ok(r) => r,
+        Err(e) => {
+            if args.format == OutputFormat::JsonReport {
+                let report = analysis_error_report(
+                    &args.root,
+                    args.base.as_deref(),
+                    &args.contract,
+                    &args.trusted_contract,
+                    &e,
+                )?;
+                println!("{}", report.to_json_pretty()?);
+            }
+            return Err(e);
+        }
+    };
     match args.format {
         OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(&result.diagnostics)?);
+        }
+        OutputFormat::JsonReport => {
+            let report =
+                VerificationReport::new(result.verification.clone(), result.diagnostics.clone());
+            println!("{}", report.to_json_pretty()?);
         }
         OutputFormat::Text => {
             if result.diagnostics.is_empty() {
@@ -231,6 +287,162 @@ fn cmd_check(args: CheckArgs) -> Result<bool> {
         &result.diagnostics,
         args.strict,
     ))
+}
+
+/// Base facts for an envelope: resolve read-only when a base was
+/// requested, and query the same contract path at that base. `contractAtBase`
+/// reflects only that query -- never the trusted file's load result.
+fn base_status_for(root: &Path, base: Option<&str>, contract: &Path) -> BaseStatus {
+    match base {
+        None => BaseStatus::not_requested(),
+        Some(b) => {
+            let resolved_sha = documentation_analyzer::git::resolve_base(root, b).ok();
+            let contract_at_base = match &resolved_sha {
+                Some(sha) => {
+                    match documentation_analyzer::git::contract_at_base(root, sha, contract) {
+                        documentation_analyzer::git::BlobPresence::Present => {
+                            ContractAtBase::Present
+                        }
+                        documentation_analyzer::git::BlobPresence::Absent => ContractAtBase::Absent,
+                        documentation_analyzer::git::BlobPresence::Unreadable => {
+                            ContractAtBase::Unreadable
+                        }
+                    }
+                }
+                None => ContractAtBase::NotChecked,
+            };
+            BaseStatus {
+                requested: true,
+                resolved_sha,
+                contract_at_base,
+            }
+        }
+    }
+}
+
+fn trusted_status(trusted: &Option<PathBuf>) -> TrustedContractStatus {
+    TrustedContractStatus::caller_supplied(trusted.as_ref().map(|p| p.display().to_string()))
+}
+
+fn base_diff_check(base_status: &BaseStatus) -> Check {
+    if base_status.requested {
+        Check::unevaluated_without_reason(CheckId::BaseDiff, true, CheckState::Skipped)
+    } else {
+        Check::unevaluated(
+            CheckId::BaseDiff,
+            false,
+            CheckState::Skipped,
+            CheckReason::NoBaseRequested,
+        )
+    }
+}
+
+/// Exit-2 envelope for an unloadable trusted contract. The trusted-file load
+/// failure lives only in the trusted-contract check (`base-contract-invalid`);
+/// `base.contractAtBase` is the independent base query. The stderr message
+/// and exit code are unchanged.
+fn trusted_contract_error_report(
+    root: &Path,
+    base: Option<&str>,
+    contract: &Path,
+    trusted: &Option<PathBuf>,
+    err: &documentation_contract::ContractError,
+) -> Result<VerificationReport> {
+    let base_status = base_status_for(root, base, contract);
+    let checks = vec![
+        Check::unevaluated_without_reason(CheckId::Worktree, true, CheckState::Skipped),
+        base_diff_check(&base_status),
+        Check::unevaluated(
+            CheckId::TrustedContract,
+            false,
+            CheckState::Error,
+            CheckReason::BaseContractInvalid,
+        )
+        .with_detail(err.to_string()),
+    ];
+    let verification = Verification::new(checks, base_status, trusted_status(trusted), &[], false);
+    Ok(VerificationReport::new(verification, Vec::new()))
+}
+
+/// Exit-2 envelope for an unloadable candidate contract when `json-report`
+/// is selected: no target/pass envelope is ever emitted on this path.
+fn candidate_contract_error_report(
+    root: &Path,
+    base: Option<&str>,
+    contract: &Path,
+    trusted: &Option<PathBuf>,
+    err: &documentation_contract::ContractError,
+) -> Result<VerificationReport> {
+    let base_status = base_status_for(root, base, contract);
+    let trusted_check = match trusted {
+        Some(_) => {
+            Check::unevaluated_without_reason(CheckId::TrustedContract, false, CheckState::Skipped)
+        }
+        None => Check::unevaluated(
+            CheckId::TrustedContract,
+            false,
+            CheckState::Skipped,
+            CheckReason::TrustedContractNotProvided,
+        ),
+    };
+    let checks = vec![
+        Check::unevaluated(
+            CheckId::Worktree,
+            true,
+            CheckState::Error,
+            CheckReason::AnalysisError,
+        )
+        .with_detail(err.to_string()),
+        base_diff_check(&base_status),
+        trusted_check,
+    ];
+    let verification = Verification::new(checks, base_status, trusted_status(trusted), &[], false);
+    Ok(VerificationReport::new(verification, Vec::new()))
+}
+
+/// Exit-2 envelope for a fatal analysis error when `json-report` is
+/// selected. No target/pass envelope is ever emitted on this path.
+fn analysis_error_report(
+    root: &Path,
+    base: Option<&str>,
+    contract: &Path,
+    trusted: &Option<PathBuf>,
+    err: &anyhow::Error,
+) -> Result<VerificationReport> {
+    let base_status = base_status_for(root, base, contract);
+    let base_diff = if base_status.requested {
+        Check::unevaluated(
+            CheckId::BaseDiff,
+            true,
+            CheckState::Skipped,
+            CheckReason::AnalysisError,
+        )
+    } else {
+        Check::unevaluated(
+            CheckId::BaseDiff,
+            false,
+            CheckState::Skipped,
+            CheckReason::NoBaseRequested,
+        )
+    };
+    let checks = vec![
+        Check::unevaluated(
+            CheckId::Worktree,
+            true,
+            CheckState::Error,
+            CheckReason::AnalysisError,
+        )
+        .with_detail(err.to_string()),
+        base_diff,
+        Check::unevaluated(
+            CheckId::TrustedContract,
+            false,
+            CheckState::Skipped,
+            CheckReason::TrustedContractNotProvided,
+        ),
+    ];
+    let verification = Verification::new(checks, base_status, trusted_status(trusted), &[], false);
+    Ok(VerificationReport::new(verification, Vec::new()))
 }
 
 fn cmd_list_rules(args: ListRulesArgs) -> Result<()> {

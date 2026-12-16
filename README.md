@@ -67,6 +67,24 @@ CI notes: use `fetch-depth: 0` so `--base` diffs and DOC103/DOC104 history
 checks see full history; shallow clones turn missing history into fail-closed
 DOC102 errors.
 
+## Verification coverage
+
+`--format json-report` is opt-in and prints a versioned envelope describing
+what was actually verified: the `worktree`, `base-diff`, and
+`trusted-contract` checks with `state`/`result`/`reason`, the resolved base
+SHA and whether the `--contract` file exists there, and the trusted-contract
+source (`caller-supplied`) plus `correspondence: not-verified` -- the tool
+compares the candidate against the file you pass and does NOT verify it is the
+contract at `--base` (base hardening is issue #3). `outcome` is `pass` only
+for a complete verification: base requested and resolved, contract present at
+that base, and worktree, base-diff, and trusted-contract all executed and
+passed with no required check skipped, not-applicable, errored, or failed;
+`worktree-only` when the worktree passed but those wider conditions did not
+hold; `fail` on violations (a base-diff git failure keeps its reason but is
+`fail`, matching DOC102/exit 1); `error` only on exit-2 paths (the envelope is
+still printed, including for an unloadable candidate contract).
+`--format text` and `--format json` are unchanged.
+
 ## Contract example
 
 ```json

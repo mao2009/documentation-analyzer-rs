@@ -49,6 +49,22 @@ documentation-analyzer explain DOC002
 CI注意：`--base` 差分とDOC103/DOC104履歴検査のため `fetch-depth: 0` を使用すること。
 shallow cloneでは履歴欠落がfail-closedのDOC102エラーになる。
 
+## 検証カバレッジ
+
+`--format json-report`（任意）は、実際に何を検証したかを示すバージョン付き
+エンベロープを出力する：`worktree`・`base-diff`・`trusted-contract` の各チェックの
+`state`/`result`/`reason`、解決済みbase SHAとそこでの `--contract` 指定ファイルの
+有無、trusted contractの出所（`caller-supplied`）と `correspondence: not-verified`
+——渡されたファイルをcandidateと比較するだけで、それが `--base` のcontractである
+ことは検証しない（base強化はissue #3）。`outcome` が `pass` になるのは、baseが要求され
+解決済みで、そのbaseにcontractが存在し、worktree・base-diff・trusted-contract の
+全チェックが実行され合格し、required のチェックが skipped/not-applicable/error/fail
+でない完全な検証の場合のみ。worktreeは合格したがこれらの条件を満たさない場合は
+`worktree-only`、違反ありは `fail`（base-diffのgit失敗はreasonを保持したまま `fail`
+で、DOC102/exit 1と一致）、exit 2 の経路のみ `error`（読み込めないcandidate
+contractを含め、それでもエンベロープは出力する）。`--format text` と
+`--format json` は変更しない。
+
 ## AI Agent の作業ループ
 
 1. `documentation.contract.json` を読む。
