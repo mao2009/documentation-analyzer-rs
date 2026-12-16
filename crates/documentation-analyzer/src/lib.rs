@@ -13,6 +13,7 @@ pub mod markdown;
 pub mod overdoc;
 pub mod rules;
 pub mod trace;
+pub mod verification;
 
 use std::path::{Path, PathBuf};
 
@@ -103,6 +104,9 @@ pub struct AnalyzeOptions {
     pub base: Option<String>,
     pub head: Option<String>,
     pub trusted_contract: Option<Contract>,
+    /// Path the trusted contract was loaded from, recorded verbatim in the
+    /// verification report (never inferred from git).
+    pub trusted_contract_path: Option<PathBuf>,
 }
 
 /// Full analysis result.
@@ -111,6 +115,9 @@ pub struct AnalysisResult {
     pub diagnostics: Vec<Diagnostic>,
     pub documents: Vec<AnalyzedDocument>,
     pub changes: Vec<git::FileChange>,
+    /// Coverage of what verification actually ran; additive, consumed by
+    /// the opt-in `json-report` format only.
+    pub verification: verification::Verification,
 }
 
 /// Run a full analysis of `root` against `contract`.
@@ -232,12 +239,30 @@ pub fn analyze(
     freshness::check(contract, &documents, &mut diagnostics);
     overdoc::check_over_documentation(contract, &documents, &mut diagnostics);
 
+    // Worktree verification is everything above: document rules and
+    // worktree-local checks. Snapshot it before git/trusted checks append so
+    // the coverage report attributes diagnostics to the right check.
+    let worktree_ok = is_pass(&diagnostics, options.strict);
+
     // Git-aware checks (diff obligations + protections). Fail-closed: a
     // requested --base that cannot be resolved is an error, never a pass.
-    let changes = if options.base.is_some() || options.head.is_some() {
+    let diff_requested = options.base.is_some() || options.head.is_some();
+    let mut diff_failure: Option<(verification::CheckReason, String)> = None;
+    let changes = if diff_requested {
         match git::compute_changes(root, options.base.as_deref(), options.head.as_deref()) {
             Ok(c) => c,
             Err(e) => {
+                diff_failure = Some((
+                    match &e {
+                        git::GitError::UnknownBase(_) => verification::CheckReason::BaseUnavailable,
+                        git::GitError::HeadMismatch(_, _) => {
+                            verification::CheckReason::HeadMismatch
+                        }
+                        git::GitError::NotARepo(_) => verification::CheckReason::NotAGitRepository,
+                        git::GitError::Command(_) => verification::CheckReason::AnalysisError,
+                    },
+                    e.to_string(),
+                ));
                 diagnostics.push(Diagnostic {
                     id: "DOC102".to_string(),
                     severity: Severity::Error,
@@ -261,13 +286,110 @@ pub fn analyze(
         Vec::new()
     };
 
+    // Base facts for the coverage report. Resolution is read-only and runs
+    // only when a diff was requested; a failed resolution stays honest as
+    // `not-checked` instead of guessing a contract state.
+    let resolved_base_sha: Option<String> = if diff_requested {
+        git::resolve_base(root, options.base.as_deref().unwrap_or("HEAD")).ok()
+    } else {
+        None
+    };
+    let contract_at_base = match &resolved_base_sha {
+        Some(sha) => {
+            if git::contract_at_base(root, sha) {
+                verification::ContractAtBase::Present
+            } else {
+                verification::ContractAtBase::Absent
+            }
+        }
+        None => verification::ContractAtBase::NotChecked,
+    };
+    let base_status = if diff_requested {
+        verification::BaseStatus {
+            requested: true,
+            resolved_sha: resolved_base_sha,
+            contract_at_base,
+        }
+    } else {
+        verification::BaseStatus::not_requested()
+    };
+
     // Trusted-contract comparison is NOT gated on a non-empty diff: an
     // empty worktree diff means worktree == base, not candidate ==
     // trusted. The trusted file is caller-supplied; skipping on empty
     // would silently pass a relaxed candidate on a clean tree.
-    if let Some(trusted) = &options.trusted_contract {
-        evasion::check_against_trusted(root, trusted, contract, &changes, &mut diagnostics);
-    }
+    let trusted_check = {
+        let contract_present = contract_at_base == verification::ContractAtBase::Present;
+        match &options.trusted_contract {
+            Some(trusted) => {
+                let before = diagnostics.len();
+                evasion::check_against_trusted(root, trusted, contract, &changes, &mut diagnostics);
+                let ok = is_pass(&diagnostics[before..], options.strict);
+                verification::Check::executed(
+                    verification::CheckId::TrustedContract,
+                    contract_present,
+                    if ok {
+                        verification::CheckResult::Pass
+                    } else {
+                        verification::CheckResult::Fail
+                    },
+                )
+            }
+            None if contract_at_base == verification::ContractAtBase::Absent => {
+                verification::Check::unevaluated(
+                    verification::CheckId::TrustedContract,
+                    false,
+                    verification::CheckState::NotApplicable,
+                    verification::CheckReason::ContractFirstIntroduced,
+                )
+            }
+            None => verification::Check::unevaluated(
+                verification::CheckId::TrustedContract,
+                contract_present,
+                verification::CheckState::Skipped,
+                verification::CheckReason::TrustedContractNotProvided,
+            ),
+        }
+    };
+
+    let worktree_check = verification::Check::executed(
+        verification::CheckId::Worktree,
+        true,
+        if worktree_ok {
+            verification::CheckResult::Pass
+        } else {
+            verification::CheckResult::Fail
+        },
+    );
+    let base_diff_check = match (&diff_failure, diff_requested) {
+        (Some((reason, detail)), _) => verification::Check::unevaluated(
+            verification::CheckId::BaseDiff,
+            true,
+            verification::CheckState::Error,
+            *reason,
+        )
+        .with_detail(detail.clone()),
+        (None, true) => verification::Check::executed(
+            verification::CheckId::BaseDiff,
+            true,
+            verification::CheckResult::Pass,
+        ),
+        (None, false) => verification::Check::unevaluated(
+            verification::CheckId::BaseDiff,
+            false,
+            verification::CheckState::Skipped,
+            verification::CheckReason::NoBaseRequested,
+        ),
+    };
+    let trusted_status = verification::TrustedContractStatus::caller_supplied(
+        options
+            .trusted_contract_path
+            .as_ref()
+            .map(|p| p.display().to_string()),
+    );
+    // Outcome is derived after every check has appended its diagnostics
+    // (the protection check below runs later), so it can never disagree
+    // with the exit code.
 
     // Pin the base revision once: every history/blob comparison below
     // (obligations, ADR history) must target the SAME snapshot the diff
@@ -312,6 +434,15 @@ pub fn analyze(
         // changes). Empty here means git returned no entries; record nothing.
     }
 
+    // Coverage is finalized against the complete diagnostic set.
+    let verification = verification::Verification::new(
+        vec![worktree_check, base_diff_check, trusted_check],
+        base_status,
+        trusted_status,
+        &diagnostics,
+        options.strict,
+    );
+
     // Deterministic ordering for reproducible output and AI consumption.
     diagnostics.sort_by(|a, b| {
         (a.id.clone(), a.path.clone(), a.line.unwrap_or(0)).cmp(&(
@@ -325,6 +456,7 @@ pub fn analyze(
         diagnostics,
         documents,
         changes,
+        verification,
     })
 }
 

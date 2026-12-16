@@ -1,0 +1,420 @@
+//! CLI-level coverage for the opt-in `--format json-report` envelope.
+//!
+//! Each test builds an isolated temp tree/repo, runs the real binary, and
+//! asserts the verification-coverage model. The legacy `json` format is
+//! pinned separately so the new envelope can never leak into it.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+const CONTRACT: &str = r#"{
+  "schemaVersion": 1,
+  "documentTypes": [
+    {
+      "name": "guide",
+      "paths": ["docs/*.md"],
+      "requiredMetadata": [],
+      "requiredSections": [],
+      "uniqueIds": false,
+      "allowEmptySections": true
+    }
+  ],
+  "changeRequirements": []
+}
+"#;
+
+const PROTECTED_CONTRACT: &str = r#"{
+  "schemaVersion": 1,
+  "documentTypes": [
+    {"name": "guide", "paths": ["docs/*.md"], "uniqueIds": false, "allowEmptySections": true}
+  ],
+  "changeRequirements": [],
+  "protected": {"paths": ["documentation.contract.json"]}
+}
+"#;
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_documentation-analyzer")
+}
+
+fn require_git() {
+    assert!(
+        Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false),
+        "git is required for this test but was not found in PATH"
+    );
+}
+
+fn check(root: &Path, extra: &[&str]) -> Output {
+    Command::new(bin())
+        .arg("check")
+        .arg("--root")
+        .arg(root)
+        .args(extra)
+        .output()
+        .expect("run documentation-analyzer")
+}
+
+fn report(out: &Output) -> serde_json::Value {
+    assert!(
+        out.status.code().is_some(),
+        "process must terminate normally; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout must be a JSON envelope ({e}): {}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    })
+}
+
+fn check_entry<'a>(report: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    report["verification"]["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|c| c["id"] == id)
+        .unwrap_or_else(|| panic!("missing check {id}: {report}"))
+}
+
+fn git(root: &Path, args: &[&str]) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn init_repo(root: &Path) {
+    assert!(git(root, &["init", "-q"]));
+    assert!(git(root, &["config", "user.name", "test"]));
+    assert!(git(root, &["config", "user.email", "test@test"]));
+}
+
+fn commit_all(root: &Path, msg: &str) {
+    assert!(git(root, &["add", "-A"]));
+    assert!(git(root, &["commit", "-qm", msg]));
+}
+
+fn head_sha(root: &Path) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("rev-parse");
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+fn write(root: &Path, rel: &str, content: &str) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("mkdir");
+    }
+    std::fs::write(path, content).expect("write");
+}
+
+/// The legacy `json` output is a bare pretty-printed diagnostics array.
+/// With no diagnostics that is exactly `[]` plus the println newline.
+#[test]
+fn legacy_json_format_is_byte_stable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(dir.path(), "documentation.contract.json", CONTRACT);
+    let out = check(dir.path(), &["--format", "json"]);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "[]\n",
+        "legacy json must stay a bare array"
+    );
+}
+
+#[test]
+fn no_base_no_trusted_is_worktree_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(dir.path(), "documentation.contract.json", CONTRACT);
+    write(dir.path(), "docs/a.md", "# A\n\nvalid\n");
+    let out = check(dir.path(), &["--format", "json-report"]);
+    assert_eq!(out.status.code(), Some(0));
+    let r = report(&out);
+    assert_eq!(r["schemaVersion"], 1);
+    assert_eq!(r["verification"]["outcome"], "worktree-only");
+
+    let wt = check_entry(&r, "worktree");
+    assert_eq!(wt["state"], "executed");
+    assert_eq!(wt["result"], "pass");
+    assert!(wt["required"].as_bool().unwrap());
+
+    let bd = check_entry(&r, "base-diff");
+    assert_eq!(bd["state"], "skipped");
+    assert_eq!(bd["result"], "not-evaluated");
+    assert_eq!(bd["reason"], "no-base-requested");
+
+    let tc = check_entry(&r, "trusted-contract");
+    assert_eq!(tc["state"], "skipped");
+    assert_eq!(tc["result"], "not-evaluated");
+    assert_eq!(tc["reason"], "trusted-contract-not-provided");
+    assert!(!tc["required"].as_bool().unwrap());
+
+    assert_eq!(r["verification"]["base"]["requested"], false);
+    assert_eq!(
+        r["verification"]["base"]["resolvedSha"],
+        serde_json::Value::Null
+    );
+    assert_eq!(r["verification"]["base"]["contractAtBase"], "not-checked");
+    assert_eq!(
+        r["verification"]["trustedContract"]["source"],
+        "caller-supplied"
+    );
+    assert_eq!(
+        r["verification"]["trustedContract"]["path"],
+        serde_json::Value::Null
+    );
+}
+
+#[test]
+fn first_introduction_is_worktree_only() {
+    require_git();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    init_repo(root);
+    write(root, "docs/a.md", "# A\n\nvalid\n");
+    commit_all(root, "base without contract");
+    // Contract appears only in the worktree: base has no contract.
+    write(root, "documentation.contract.json", CONTRACT);
+
+    let out = check(root, &["--base", "HEAD", "--format", "json-report"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "first introduction stays allowed"
+    );
+    let r = report(&out);
+    assert_eq!(r["verification"]["outcome"], "worktree-only");
+    let tc = check_entry(&r, "trusted-contract");
+    assert_eq!(tc["state"], "not-applicable");
+    assert_eq!(tc["result"], "not-evaluated");
+    assert_eq!(tc["reason"], "contract-first-introduced");
+    assert_eq!(r["verification"]["base"]["contractAtBase"], "absent");
+}
+
+#[test]
+fn base_contract_present_and_trusted_passes() {
+    require_git();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    init_repo(root);
+    write(root, "documentation.contract.json", CONTRACT);
+    write(root, "docs/a.md", "# A\n\nvalid\n");
+    commit_all(root, "base with contract");
+
+    let trusted = root.join("documentation.contract.json");
+    let out = check(
+        root,
+        &[
+            "--base",
+            "HEAD",
+            "--trusted-contract",
+            trusted.to_str().unwrap(),
+            "--format",
+            "json-report",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let r = report(&out);
+    assert_eq!(r["verification"]["outcome"], "pass");
+    let tc = check_entry(&r, "trusted-contract");
+    assert_eq!(tc["state"], "executed");
+    assert_eq!(tc["result"], "pass");
+    assert!(tc["required"].as_bool().unwrap());
+    assert_eq!(r["verification"]["base"]["contractAtBase"], "present");
+    assert_eq!(
+        r["verification"]["base"]["resolvedSha"],
+        head_sha(root).as_str()
+    );
+}
+
+#[test]
+fn relaxed_trusted_contract_fails() {
+    require_git();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    init_repo(root);
+    // Candidate contract: guide has no required sections.
+    write(root, "documentation.contract.json", CONTRACT);
+    write(root, "docs/a.md", "# A\n\nvalid\n");
+    commit_all(root, "base with contract");
+    // Trusted contract demands a section the candidate dropped.
+    write(
+        root,
+        "trusted.json",
+        r#"{
+          "schemaVersion": 1,
+          "documentTypes": [{"name": "guide", "paths": ["docs/*.md"], "requiredSections": ["Context"]}],
+          "changeRequirements": []
+        }"#,
+    );
+
+    let trusted = root.join("trusted.json");
+    let out = check(
+        root,
+        &[
+            "--base",
+            "HEAD",
+            "--trusted-contract",
+            trusted.to_str().unwrap(),
+            "--format",
+            "json-report",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let r = report(&out);
+    assert_eq!(r["verification"]["outcome"], "fail");
+    let tc = check_entry(&r, "trusted-contract");
+    assert_eq!(tc["state"], "executed");
+    assert_eq!(tc["result"], "fail");
+    assert!(
+        r["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == "DOC202"),
+        "expected DOC202: {r}"
+    );
+}
+
+#[test]
+fn unresolvable_base_is_base_unavailable() {
+    require_git();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    init_repo(root);
+    write(root, "documentation.contract.json", CONTRACT);
+    write(root, "docs/a.md", "# A\n\nvalid\n");
+    commit_all(root, "init");
+
+    let out = check(
+        root,
+        &["--base", "does-not-exist-xyz", "--format", "json-report"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let r = report(&out);
+    assert_eq!(r["verification"]["outcome"], "fail");
+    let bd = check_entry(&r, "base-diff");
+    assert_eq!(bd["state"], "error");
+    assert_eq!(bd["result"], "not-evaluated");
+    assert_eq!(bd["reason"], "base-unavailable");
+    assert!(r["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["id"] == "DOC102"));
+}
+
+#[test]
+fn invalid_trusted_contract_emits_error_envelope() {
+    require_git();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    init_repo(root);
+    write(root, "documentation.contract.json", CONTRACT);
+    write(root, "docs/a.md", "# A\n\nvalid\n");
+    commit_all(root, "init");
+    write(root, "bad.json", "{not json");
+
+    let trusted = root.join("bad.json");
+    let out = check(
+        root,
+        &[
+            "--base",
+            "HEAD",
+            "--trusted-contract",
+            trusted.to_str().unwrap(),
+            "--format",
+            "json-report",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "exit code must stay 2");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("invalid trusted contract"),
+        "stderr must keep the message: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r = report(&out);
+    assert_eq!(r["verification"]["outcome"], "error");
+    let tc = check_entry(&r, "trusted-contract");
+    assert_eq!(tc["state"], "error");
+    assert_eq!(tc["result"], "not-evaluated");
+    assert_eq!(tc["reason"], "base-contract-invalid");
+    assert_eq!(r["verification"]["base"]["contractAtBase"], "invalid");
+}
+
+#[test]
+fn protected_path_without_trusted_fails() {
+    require_git();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    init_repo(root);
+    write(root, "documentation.contract.json", PROTECTED_CONTRACT);
+    write(root, "docs/a.md", "# A\n\nvalid\n");
+    commit_all(root, "base");
+    // Touch the protected contract in the worktree.
+    write(
+        root,
+        "documentation.contract.json",
+        &PROTECTED_CONTRACT.replace("\"changeRequirements\": []", "\"changeRequirements\": [] "),
+    );
+
+    let out = check(root, &["--base", "HEAD", "--format", "json-report"]);
+    assert_eq!(out.status.code(), Some(1));
+    let r = report(&out);
+    assert_eq!(r["verification"]["outcome"], "fail");
+    assert!(r["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["id"] == "DOC206"));
+    let tc = check_entry(&r, "trusted-contract");
+    assert_eq!(tc["state"], "skipped");
+    assert_eq!(tc["reason"], "trusted-contract-not-provided");
+    assert!(
+        tc["required"].as_bool().unwrap(),
+        "contract exists at base, so the skipped check is required"
+    );
+}
+
+#[test]
+fn envelope_diagnostics_match_legacy_array() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(dir.path(), "documentation.contract.json", CONTRACT);
+    // Unclassified markdown under docs/ => DOC010.
+    write(dir.path(), "docs/loose.md", "# Loose\n");
+
+    let legacy = check(dir.path(), &["--format", "json"]);
+    let envelope = check(dir.path(), &["--format", "json-report"]);
+    assert_eq!(legacy.status.code(), envelope.status.code());
+    let legacy_json: serde_json::Value =
+        serde_json::from_slice(&legacy.stdout).expect("legacy array");
+    let r = report(&envelope);
+    assert_eq!(
+        legacy_json, r["diagnostics"],
+        "envelope diagnostics must be identical to the legacy array"
+    );
+}
+
+#[test]
+fn json_report_is_deterministic() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(dir.path(), "documentation.contract.json", CONTRACT);
+    write(dir.path(), "docs/a.md", "# A\n\nvalid\n");
+    let first = check(dir.path(), &["--format", "json-report"]);
+    let second = check(dir.path(), &["--format", "json-report"]);
+    assert_eq!(first.stdout, second.stdout, "output must be byte-stable");
+}

@@ -173,6 +173,29 @@ pub fn resolve_base(root: &Path, base: &str) -> Result<String, GitError> {
     Ok(sha)
 }
 
+/// True when `documentation.contract.json` exists at the resolved base
+/// commit. One read-only `git cat-file -e <sha>:<path>` query (argument
+/// vector, no shell); a missing path or any git failure is `false`, so the
+/// caller reports `absent` rather than inventing a contract.
+pub fn contract_at_base(root: &Path, base_sha: &str) -> bool {
+    if reject_flag_like(base_sha).is_err() {
+        return false;
+    }
+    let spec = format!("{base_sha}:documentation.contract.json");
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .arg("-c")
+        .arg("core.quotepath=false")
+        .arg("--no-pager")
+        .arg("cat-file")
+        .arg("-e")
+        .arg(&spec)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 /// Parse `git diff --name-status -z` output (`STATUS\0PATH\0...`).
 /// Fails closed on truncated or unexpected shapes instead of silently
 /// dropping entries: a non-empty payload must be NUL-terminated, every
