@@ -50,11 +50,34 @@ pub const MAX_DOCUMENT_BYTES: u64 = 2 * 1024 * 1024;
 /// buffered content (a superset of this first-chunk probe).
 pub const BINARY_PROBE_BYTES: usize = 8 * 1024;
 
+/// Three-way result of classifying a path against `documentTypes`.
+///
+/// `Excluded` is deliberately distinct from `Unclassified`: a path that a
+/// documentType matched but explicitly excluded is *out of scope*, not a
+/// stray document. Collapsing both into `None` made excluded paths (and
+/// unclaimed binaries) look like documents to the size guard and DOC010
+/// (#15).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileClass {
+    /// Claimed by this documentType (first-match-wins).
+    Document(String),
+    /// Matched a documentType's `paths` but was excluded by its `exclude`
+    /// (and no later documentType claimed it).
+    Excluded,
+    /// Matched no documentType at all.
+    Unclassified,
+}
+
 #[derive(Debug, Clone)]
 pub struct DiscoveredFile {
     pub path: PathBuf,
     pub rel: String,
     pub document_type: Option<String>,
+    /// True when a documentType's `paths` matched but its `exclude` (or a
+    /// later type's exclusion of the same path) kept it out of scope.
+    /// Excluded entries stay in the list for classification visibility but
+    /// are never opened, diagnosed, or analyzed.
+    pub excluded: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -82,8 +105,16 @@ pub enum DocumentReadOutcome {
 }
 
 /// Read a document with pre-checks: symlink refusal, non-regular-file
-/// refusal, metadata size pre-check, capped read, binary (NUL) probe,
+/// refusal, an 8 KiB binary probe, the metadata size guard, a capped read,
 /// then UTF-8 validation.
+///
+/// The binary probe runs before the size guard is trusted so an oversized
+/// binary that a documentType claims is reported as [`NotText`] (DOC006)
+/// when a NUL appears within the first [`BINARY_PROBE_BYTES`]. A NUL after
+/// that probe window is not scanned (bounded read by design), so a
+/// late-NUL file can still be [`TooLarge`] (DOC401, #15). The reverse
+/// order turned every large binary in a classified tree into a bogus
+/// "document exceeds 2 MiB" error.
 pub fn read_document_text(path: &Path) -> DocumentReadOutcome {
     let meta_size: Option<u64> = match std::fs::symlink_metadata(path) {
         Ok(m) => {
@@ -100,11 +131,6 @@ pub fn read_document_text(path: &Path) -> DocumentReadOutcome {
             if !m.file_type().is_file() {
                 return DocumentReadOutcome::Io("refused to read non-regular file".to_string());
             }
-            if m.len() > MAX_DOCUMENT_BYTES {
-                return DocumentReadOutcome::TooLarge {
-                    actual: Some(m.len()),
-                };
-            }
             Some(m.len())
         }
         // Metadata failure is fail-closed immediately (R11-a): falling
@@ -113,19 +139,40 @@ pub fn read_document_text(path: &Path) -> DocumentReadOutcome {
         // calls). The concrete I/O error is returned, never a skip.
         Err(e) => return DocumentReadOutcome::Io(e.to_string()),
     };
-    let file = match std::fs::File::open(path) {
+    let mut file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) => return DocumentReadOutcome::Io(e.to_string()),
     };
-    // Cap the read so a file that lied about its size (sparse, racing,
-    // /proc-style) still cannot OOM: at most MAX + 1 bytes are buffered.
     let mut buf = Vec::new();
-    let read_result = {
+    {
         use std::io::Read as _;
-        file.take(MAX_DOCUMENT_BYTES + 1).read_to_end(&mut buf)
-    };
-    if let Err(e) = read_result {
-        return DocumentReadOutcome::Io(e.to_string());
+        // #15: probe the first chunk for NUL bytes before deciding the file
+        // is an oversized *document*. Bounded by BINARY_PROBE_BYTES, so this
+        // never reads a huge file in full.
+        if let Err(e) = file
+            .by_ref()
+            .take(BINARY_PROBE_BYTES as u64)
+            .read_to_end(&mut buf)
+        {
+            return DocumentReadOutcome::Io(e.to_string());
+        }
+        if buf.contains(&0u8) {
+            return DocumentReadOutcome::NotText {
+                reason: "binary content detected (NUL byte)".to_string(),
+            };
+        }
+        // The metadata size pre-check now runs *after* the probe: a text
+        // document over the guard is still refused without a full read.
+        if meta_size.is_some_and(|size| size > MAX_DOCUMENT_BYTES) {
+            return DocumentReadOutcome::TooLarge { actual: meta_size };
+        }
+        // Cap the rest of the read so a file that lied about its size
+        // (sparse, racing, /proc-style) still cannot OOM: at most MAX + 1
+        // bytes are buffered in total.
+        let remaining = MAX_DOCUMENT_BYTES + 1 - buf.len() as u64;
+        if let Err(e) = file.take(remaining).read_to_end(&mut buf) {
+            return DocumentReadOutcome::Io(e.to_string());
+        }
     }
     if buf.len() as u64 > MAX_DOCUMENT_BYTES {
         return DocumentReadOutcome::TooLarge {
@@ -175,17 +222,31 @@ pub fn document_text_from_bytes(bytes: &[u8]) -> DocumentReadOutcome {
     }
 }
 
-/// Metadata-only size pre-check for unclassified files (Lane A).
+/// Metadata-only size pre-check for unclassified files that look like
+/// documents (Lane A, refined by #15).
 /// Returns `Some(len)` only when `symlink_metadata` confirms the file
 /// exceeds [`MAX_DOCUMENT_BYTES`]. Never opens or reads content, so a
-/// huge non-document blob reports DOC401 without a content probe; an
-/// unknown size (missing metadata, races) yields `None` and the caller
-/// lists the file without a diagnostic instead of touching its bytes.
+/// huge unclassified Markdown file reports DOC401 without a content
+/// probe; an unknown size (missing metadata, races) yields `None`.
+/// Callers must only apply this to paths for which [`looks_like_doc`]
+/// holds: a binary that no documentType claims is not a document merely
+/// because it is large (#15).
 /// Symlinks are never followed here either (`symlink_metadata` reports
 /// the link itself, whose length cannot exceed the guard).
 pub fn unclassified_size_over_guard(path: &Path) -> Option<u64> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     (meta.len() > MAX_DOCUMENT_BYTES).then_some(meta.len())
+}
+
+/// True when an unclassified path looks like a documentation file:
+/// Markdown under `docs/` or a top-level README.
+///
+/// Shared by the unclassified size guard and DOC010 so both agree on
+/// what counts as a document candidate. A 3 MiB blob named `*.bin` is
+/// not one, so it must not be reported as an oversized document (#15).
+pub(crate) fn looks_like_doc(rel: &str) -> bool {
+    rel.ends_with(".md")
+        && (rel.starts_with("docs/") || rel == "README.md" || rel == "README.ja.md")
 }
 
 /// FNV-1a (64-bit) over raw bytes. Inline (no dependency) and deterministic
@@ -286,18 +347,27 @@ pub fn discover_files(root: &Path, contract: &Contract) -> anyhow::Result<Vec<Di
             if rel.is_empty() {
                 continue;
             }
-            if let Some(doc_type) = classify(&rel, contract)? {
-                out.push(DiscoveredFile {
+            match classify_file(&rel, contract)? {
+                FileClass::Document(doc_type) => out.push(DiscoveredFile {
                     path: entry.path().to_path_buf(),
                     rel,
                     document_type: Some(doc_type),
-                });
-            } else if let Some(doc_type) = expecting_document_type(&rel, contract)? {
-                out.push(DiscoveredFile {
-                    path: entry.path().to_path_buf(),
-                    rel,
-                    document_type: Some(doc_type),
-                });
+                    excluded: false,
+                }),
+                // Explicitly excluded: out of scope, never an entry (the
+                // R9-a exact-hit rule in `expecting_document_type` keeps
+                // this silent even when a pattern names a dir beneath).
+                FileClass::Excluded => {}
+                FileClass::Unclassified => {
+                    if let Some(doc_type) = expecting_document_type(&rel, contract)? {
+                        out.push(DiscoveredFile {
+                            path: entry.path().to_path_buf(),
+                            rel,
+                            document_type: Some(doc_type),
+                            excluded: false,
+                        });
+                    }
+                }
             }
             continue;
         }
@@ -312,11 +382,17 @@ pub fn discover_files(root: &Path, contract: &Contract) -> anyhow::Result<Vec<Di
         if rel.is_empty() {
             continue;
         }
-        let doc_type = classify(&rel, contract)?;
+        let doc_type = classify_file(&rel, contract)?;
+        let (document_type, excluded) = match doc_type {
+            FileClass::Document(name) => (Some(name), false),
+            FileClass::Excluded => (None, true),
+            FileClass::Unclassified => (None, false),
+        };
         out.push(DiscoveredFile {
             path: entry.path().to_path_buf(),
             rel,
-            document_type: doc_type,
+            document_type,
+            excluded,
         });
     }
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
@@ -345,15 +421,42 @@ fn matches_any(patterns: &[String], rel: &str) -> anyhow::Result<bool> {
 
 /// Real classification shared with change-obligation checks (R8):
 /// first-match-wins over `documentTypes` order, honoring each type's
-/// `exclude`. `pub(crate)` so `change.rs` reuses this exact evaluation
-/// instead of a paths-only approximation that ignores exclude/order.
+/// `exclude`. Kept as a thin `Option<String>` wrapper over
+/// [`classify_file`] so `change.rs` behavior is unchanged; callers that
+/// must distinguish "excluded" from "unclassified" (discovery) use the
+/// tri-state directly.
 pub(crate) fn classify(rel: &str, contract: &Contract) -> anyhow::Result<Option<String>> {
+    Ok(match classify_file(rel, contract)? {
+        FileClass::Document(name) => Some(name),
+        FileClass::Excluded | FileClass::Unclassified => None,
+    })
+}
+
+/// Tri-state classification: first-match-wins over `documentTypes` order,
+/// honoring each type's `exclude` with exactly the same evaluation as
+/// [`classify`].
+///
+/// A path excluded by every type that names it is [`FileClass::Excluded`]
+/// (out of scope), not [`FileClass::Unclassified`] (a stray document).
+/// `exclude` only applies within a type: a later type that claims the path
+/// still wins, matching the historical `classify` loop.
+pub(crate) fn classify_file(rel: &str, contract: &Contract) -> anyhow::Result<FileClass> {
+    let mut excluded = false;
     for dt in &contract.document_types {
-        if matches_any(&dt.paths, rel)? && !matches_any(&dt.exclude, rel)? {
-            return Ok(Some(dt.name.clone()));
+        if !matches_any(&dt.paths, rel)? {
+            continue;
         }
+        if matches_any(&dt.exclude, rel)? {
+            excluded = true;
+            continue;
+        }
+        return Ok(FileClass::Document(dt.name.clone()));
     }
-    Ok(None)
+    Ok(if excluded {
+        FileClass::Excluded
+    } else {
+        FileClass::Unclassified
+    })
 }
 
 /// R9-a: the first documentType that expects documents *under* `rel`.
@@ -413,6 +516,52 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, bytes).unwrap();
         path
+    }
+
+    /// Sparse file of `len` bytes: instant and no dirty pages, so oversize
+    /// fixtures cost nothing.
+    fn write_sparse(root: &Path, rel: &str, len: u64) -> PathBuf {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(len).unwrap();
+        path
+    }
+
+    /// Drop every permission bit (unix) so any `open()` would fail. A test
+    /// that still sees no DOC006 proves the path was never read; on other
+    /// platforms this is a no-op and only the diagnostic assertions hold.
+    fn make_unreadable(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+    }
+
+    /// docs/** with docs/generated/** excluded: the #15 repro shape.
+    fn excluded_contract() -> Contract {
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "documentTypes": [{
+                "name": "spec",
+                "paths": ["docs/**"],
+                "exclude": ["docs/generated/**"],
+                "requiredSections": [],
+                "bannedPlaceholders": []
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn adr_only_contract() -> Contract {
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "documentTypes": [{"name": "adr", "paths": ["docs/adr/*.md"]}]
+        }))
+        .unwrap()
     }
 
     fn analyze_docs(
@@ -984,6 +1133,60 @@ mod tests {
         assert_eq!(draft.document_type, None, "excluded file stays untyped");
     }
 
+    // #15: exclude applies per documentType, not globally. An early type
+    // that excludes a path must not stop a later type from claiming it:
+    // first-match-wins means the first type whose paths match AND whose
+    // exclude does not, exactly like the historical classifier.
+    #[test]
+    fn later_document_type_claims_path_excluded_by_earlier_one() {
+        let contract: Contract = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "documentTypes": [
+                {"name": "spec", "paths": ["docs/**"], "exclude": ["docs/generated/**"]},
+                {"name": "generated", "paths": ["docs/generated/*.md"]}
+            ]
+        }))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        write_bytes(dir.path(), "docs/generated/note.md", b"# Note\n");
+        write_bytes(dir.path(), "docs/generated/blob.bin", b"\x00binary");
+        let files = discover_files(dir.path(), &contract).unwrap();
+        let note = files
+            .iter()
+            .find(|f| f.rel == "docs/generated/note.md")
+            .unwrap();
+        assert_eq!(
+            note.document_type.as_deref(),
+            Some("generated"),
+            "later type must claim a path excluded by an earlier type"
+        );
+        assert!(!note.excluded, "claimed path is not excluded");
+        let blob = files
+            .iter()
+            .find(|f| f.rel == "docs/generated/blob.bin")
+            .unwrap();
+        assert!(blob.excluded, "no later type claims the .bin");
+        assert_eq!(blob.document_type, None);
+        let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        assert!(
+            result
+                .documents
+                .iter()
+                .any(|d| d.rel == "docs/generated/note.md"
+                    && d.document_type.as_deref() == Some("generated")),
+            "claimed path must be analyzed as its later type: {:?}",
+            result.documents.iter().map(|d| &d.rel).collect::<Vec<_>>()
+        );
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.path.starts_with("docs/generated/")),
+            "no DOC010/DOC401 for claimed or excluded generated paths, got: {:?}",
+            result.diagnostics
+        );
+    }
+
     // M6 regression: unclassified markdown under docs/ is still DOC010.
     #[test]
     fn doc010_regression_for_stray_docs() {
@@ -1078,28 +1281,122 @@ mod tests {
         );
     }
 
-    // Lane A: a huge unclassified blob is DOC401 via the metadata-only
-    // size check, without any content read. The file is made unreadable
-    // (unix) so any content probe would surface as DOC006 instead: the
-    // absence of DOC006 proves no read was attempted (on unix), while
-    // the DOC401 itself proves the metadata guard fired.
+    // Lane A + #15: a huge unclassified *binary* is not a document and is
+    // therefore silent. This is the corrected #15 behavior, not a cap
+    // weakening: unclassified files are still never read (the file is
+    // unreadable on unix, so any open would surface as DOC006), and the
+    // size guard still applies to unclassified files that look like docs
+    // (`unclassified_markdown_over_guard_still_doc401`).
     #[test]
-    fn huge_unclassified_blob_is_doc401_without_content_read() {
+    fn huge_unclassified_blob_is_silent_without_content_read() {
         let dir = tempfile::tempdir().unwrap();
         let contract = spec_contract();
         write_bytes(dir.path(), "docs/real.md", b"# Real\n");
-        let path = dir.path().join("assets/big.bin");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        {
-            // Sparse: instant, no 3 MiB of dirty pages.
-            let f = std::fs::File::create(&path).unwrap();
-            f.set_len(MAX_DOCUMENT_BYTES + 1024).unwrap();
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        }
+        let path = write_sparse(dir.path(), "assets/big.bin", MAX_DOCUMENT_BYTES + 1024);
+        make_unreadable(&path);
+        // The metadata guard still sees the size; the caller just no
+        // longer treats a non-document as a document.
+        assert_eq!(
+            unclassified_size_over_guard(&path),
+            Some(MAX_DOCUMENT_BYTES + 1024)
+        );
+        let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        assert!(
+            result.diagnostics.is_empty(),
+            "huge unclassified binary must be silent (no DOC401/DOC006), got: {:?}",
+            result.diagnostics
+        );
+        // It stays listed as an unclassified entry (like any small blob),
+        // with no parsed content and no read behind it.
+        let listed = result
+            .documents
+            .iter()
+            .find(|d| d.rel == "assets/big.bin")
+            .expect("unclassified file stays listed without being read");
+        assert_eq!(listed.document_type, None);
+        assert!(listed.parsed.sections.is_empty() && listed.parsed.links.is_empty());
+    }
+
+    // #15: a file a documentType explicitly excludes is out of scope: no
+    // DOC401 (it is not an oversized document), no DOC010 (it is not a
+    // stray document), no DOC006 (it is never opened), and it never enters
+    // the analyzed document list. The unreadable permissions prove the
+    // no-read property on unix.
+    #[test]
+    fn excluded_binary_over_guard_is_out_of_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let contract = excluded_contract();
+        write_bytes(dir.path(), "docs/ok.md", b"# Ok\n");
+        let path = write_sparse(
+            dir.path(),
+            "docs/generated/blob.bin",
+            MAX_DOCUMENT_BYTES + 1024,
+        );
+        make_unreadable(&path);
+        let files = discover_files(dir.path(), &contract).unwrap();
+        let blob = files
+            .iter()
+            .find(|f| f.rel == "docs/generated/blob.bin")
+            .expect("excluded path stays visible to discovery");
+        assert!(blob.excluded, "exclusion must be preserved, not collapsed");
+        assert_eq!(blob.document_type, None);
+        let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.path == "docs/generated/blob.bin"),
+            "excluded binary must be silent, got: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            !result
+                .documents
+                .iter()
+                .any(|d| d.rel == "docs/generated/blob.bin"),
+            "excluded file must not be analyzed as a document"
+        );
+    }
+
+    // #15: excluded Markdown is out of scope whether small or over the
+    // guard: no DOC010 and no DOC401. The big one is unreadable on unix,
+    // proving it is never opened.
+    #[test]
+    fn excluded_markdown_is_out_of_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let contract = excluded_contract();
+        write_bytes(dir.path(), "docs/ok.md", b"# Ok\n");
+        write_bytes(dir.path(), "docs/generated/small.md", b"# Small\n");
+        let path = write_sparse(
+            dir.path(),
+            "docs/generated/big.md",
+            MAX_DOCUMENT_BYTES + 1024,
+        );
+        make_unreadable(&path);
+        let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        assert!(
+            result.diagnostics.is_empty(),
+            "excluded Markdown must be silent (no DOC010/DOC401), got: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            !result
+                .documents
+                .iter()
+                .any(|d| d.rel.starts_with("docs/generated/")),
+            "excluded files must not be analyzed: {:?}",
+            result.documents.iter().map(|d| &d.rel).collect::<Vec<_>>()
+        );
+    }
+
+    // #15: unclassified Markdown under docs/ keeps the metadata-only size
+    // guard: DOC401 without opening it (unreadable on unix, so no DOC006).
+    #[test]
+    fn unclassified_markdown_over_guard_still_doc401() {
+        let dir = tempfile::tempdir().unwrap();
+        let contract = adr_only_contract();
+        let path = write_sparse(dir.path(), "docs/stray.md", MAX_DOCUMENT_BYTES + 1024);
+        make_unreadable(&path);
         assert_eq!(
             unclassified_size_over_guard(&path),
             Some(MAX_DOCUMENT_BYTES + 1024)
@@ -1109,21 +1406,80 @@ mod tests {
             result
                 .diagnostics
                 .iter()
-                .any(|d| d.id == "DOC401" && d.path == "assets/big.bin"),
-            "expected DOC401, got: {:?}",
+                .any(|d| d.id == "DOC401" && d.path == "docs/stray.md"),
+            "unclassified oversized Markdown must stay DOC401, got: {:?}",
             result.diagnostics
         );
         assert!(
             !result
                 .diagnostics
                 .iter()
-                .any(|d| d.id == "DOC006" && d.path == "assets/big.bin"),
-            "no content probe may run (would be DOC006), got: {:?}",
+                .any(|d| d.id == "DOC006" && d.path == "docs/stray.md"),
+            "the metadata guard must not open the file, got: {:?}",
+            result.diagnostics
+        );
+        assert!(!result.documents.iter().any(|d| d.rel == "docs/stray.md"));
+    }
+
+    // #15: an included (classified) binary over the guard is a not-text
+    // document (DOC006), never DOC401: the 8 KiB NUL probe runs before the
+    // size guard is trusted.
+    #[test]
+    fn included_binary_over_guard_is_not_text_not_doc401() {
+        let dir = tempfile::tempdir().unwrap();
+        let contract = spec_contract();
+        let path = dir.path().join("docs/binary.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(b"\x00binary header").unwrap();
+            f.set_len(MAX_DOCUMENT_BYTES + 1024).unwrap();
+        }
+        assert!(matches!(
+            read_document_text(&path),
+            DocumentReadOutcome::NotText { .. }
+        ));
+        let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        assert!(
+            result.diagnostics.iter().any(|d| d.id == "DOC006"
+                && d.path == "docs/binary.md"
+                && d.message.contains("not a text document")),
+            "expected not-text DOC006, got: {:?}",
             result.diagnostics
         );
         assert!(
-            !result.documents.iter().any(|d| d.rel == "assets/big.bin"),
-            "over-guard file must not be listed as a document"
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.id == "DOC401" && d.path == "docs/binary.md"),
+            "binary must not be reported as an oversized document, got: {:?}",
+            result.diagnostics
+        );
+    }
+
+    // #15: the NUL probe is bounded to the first BINARY_PROBE_BYTES. A NUL
+    // after that window is not scanned (bounded read by design), so an
+    // over-guard classified file with a late NUL is still TooLarge/DOC401,
+    // not NotText. Pins the documented limit of the probe heuristic.
+    #[test]
+    fn late_nul_after_probe_is_not_scanned_and_stays_doc401() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("docs/late-nul.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&vec![b'a'; BINARY_PROBE_BYTES]).unwrap();
+            f.write_all(b"\x00").unwrap();
+            f.set_len(MAX_DOCUMENT_BYTES + 1024).unwrap();
+        }
+        assert!(
+            matches!(
+                read_document_text(&path),
+                DocumentReadOutcome::TooLarge { .. }
+            ),
+            "a NUL past the 8 KiB probe must not flip TooLarge to NotText"
         );
     }
 
