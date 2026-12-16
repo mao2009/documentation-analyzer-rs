@@ -283,6 +283,13 @@ fn derive_outcome(
     if fatal {
         return Outcome::Error;
     }
+    // An error check cannot support a pass: `fatal` is intentionally narrow
+    // (exit-2 reasons), but e.g. a base-diff git failure is still an error
+    // check. The CLI adds DOC102 today; the public constructor must not rely
+    // on that.
+    if checks.iter().any(|c| c.state == CheckState::Error) {
+        return Outcome::Fail;
+    }
     if checks
         .iter()
         .any(|c| c.state == CheckState::Executed && c.result == CheckResult::Fail)
@@ -502,6 +509,33 @@ mod tests {
             false,
         );
         assert_eq!(v.outcome, Outcome::Error);
+    }
+
+    /// N2: even with a passing trusted check, a requested+resolved+present
+    /// base, and no diagnostics, an error check must disqualify Pass. This
+    /// is exactly the combination the public constructor could otherwise
+    /// turn into a false pass.
+    #[test]
+    fn error_check_disqualifies_pass() {
+        let checks = vec![
+            Check::executed(CheckId::Worktree, true, CheckResult::Pass),
+            Check::unevaluated(
+                CheckId::BaseDiff,
+                true,
+                CheckState::Error,
+                CheckReason::AnalysisError,
+            ),
+            Check::executed(CheckId::TrustedContract, true, CheckResult::Pass),
+        ];
+        let v = Verification::new(
+            checks,
+            BaseStatus::requested(Some("deadbeef".to_string()), ContractAtBase::Present),
+            TrustedContractStatus::caller_supplied(None),
+            &[],
+            false,
+        );
+        assert_eq!(v.outcome, Outcome::Fail);
+        assert!(v.validate().is_ok());
     }
 
     #[test]

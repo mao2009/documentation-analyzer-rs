@@ -72,11 +72,14 @@ DOC102 errors.
 `--format json-report` is opt-in and prints a versioned envelope describing
 what was actually verified: the `worktree`, `base-diff`, and
 `trusted-contract` checks with `state`/`result`/`reason`, the resolved base
-SHA and whether `documentation.contract.json` exists there, and the
-trusted-contract source. `outcome` is `pass` only when trusted-contract
-verification executed and passed, `worktree-only` when only the worktree was
-verified, `fail` on violations, and `error` on exit-2 paths (the envelope is
-still printed). `--format text` and `--format json` are unchanged.
+SHA and whether the `--contract` file exists there, and the trusted-contract
+source. `outcome` is `pass` only when the base was requested and resolved, the
+contract exists at that base, and trusted-contract verification executed and
+passed; `worktree-only` when the worktree passed but those wider conditions
+did not hold; `fail` on violations (a base-diff git failure keeps its reason
+but is `fail`, matching DOC102/exit 1); `error` only on exit-2 paths (the
+envelope is still printed, including for an unloadable candidate contract).
+`--format text` and `--format json` are unchanged.
 
 ## Contract example
 
