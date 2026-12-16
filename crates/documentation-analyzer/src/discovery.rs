@@ -109,8 +109,10 @@ pub enum DocumentReadOutcome {
 /// then UTF-8 validation.
 ///
 /// The binary probe runs before the size guard is trusted so an oversized
-/// *binary* that a documentType claims is reported as [`NotText`]
-/// (DOC006), never as an oversized document (DOC401, #15). The reverse
+/// binary that a documentType claims is reported as [`NotText`] (DOC006)
+/// when a NUL appears within the first [`BINARY_PROBE_BYTES`]. A NUL after
+/// that probe window is not scanned (bounded read by design), so a
+/// late-NUL file can still be [`TooLarge`] (DOC401, #15). The reverse
 /// order turned every large binary in a classified tree into a bogus
 /// "document exceeds 2 MiB" error.
 pub fn read_document_text(path: &Path) -> DocumentReadOutcome {
@@ -1131,6 +1133,60 @@ mod tests {
         assert_eq!(draft.document_type, None, "excluded file stays untyped");
     }
 
+    // #15: exclude applies per documentType, not globally. An early type
+    // that excludes a path must not stop a later type from claiming it:
+    // first-match-wins means the first type whose paths match AND whose
+    // exclude does not, exactly like the historical classifier.
+    #[test]
+    fn later_document_type_claims_path_excluded_by_earlier_one() {
+        let contract: Contract = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "documentTypes": [
+                {"name": "spec", "paths": ["docs/**"], "exclude": ["docs/generated/**"]},
+                {"name": "generated", "paths": ["docs/generated/*.md"]}
+            ]
+        }))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        write_bytes(dir.path(), "docs/generated/note.md", b"# Note\n");
+        write_bytes(dir.path(), "docs/generated/blob.bin", b"\x00binary");
+        let files = discover_files(dir.path(), &contract).unwrap();
+        let note = files
+            .iter()
+            .find(|f| f.rel == "docs/generated/note.md")
+            .unwrap();
+        assert_eq!(
+            note.document_type.as_deref(),
+            Some("generated"),
+            "later type must claim a path excluded by an earlier type"
+        );
+        assert!(!note.excluded, "claimed path is not excluded");
+        let blob = files
+            .iter()
+            .find(|f| f.rel == "docs/generated/blob.bin")
+            .unwrap();
+        assert!(blob.excluded, "no later type claims the .bin");
+        assert_eq!(blob.document_type, None);
+        let result = crate::analyze(dir.path(), &contract, &AnalyzeOptions::default()).unwrap();
+        assert!(
+            result
+                .documents
+                .iter()
+                .any(|d| d.rel == "docs/generated/note.md"
+                    && d.document_type.as_deref() == Some("generated")),
+            "claimed path must be analyzed as its later type: {:?}",
+            result.documents.iter().map(|d| &d.rel).collect::<Vec<_>>()
+        );
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.path.starts_with("docs/generated/")),
+            "no DOC010/DOC401 for claimed or excluded generated paths, got: {:?}",
+            result.diagnostics
+        );
+    }
+
     // M6 regression: unclassified markdown under docs/ is still DOC010.
     #[test]
     fn doc010_regression_for_stray_docs() {
@@ -1399,6 +1455,31 @@ mod tests {
                 .any(|d| d.id == "DOC401" && d.path == "docs/binary.md"),
             "binary must not be reported as an oversized document, got: {:?}",
             result.diagnostics
+        );
+    }
+
+    // #15: the NUL probe is bounded to the first BINARY_PROBE_BYTES. A NUL
+    // after that window is not scanned (bounded read by design), so an
+    // over-guard classified file with a late NUL is still TooLarge/DOC401,
+    // not NotText. Pins the documented limit of the probe heuristic.
+    #[test]
+    fn late_nul_after_probe_is_not_scanned_and_stays_doc401() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("docs/late-nul.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&vec![b'a'; BINARY_PROBE_BYTES]).unwrap();
+            f.write_all(b"\x00").unwrap();
+            f.set_len(MAX_DOCUMENT_BYTES + 1024).unwrap();
+        }
+        assert!(
+            matches!(
+                read_document_text(&path),
+                DocumentReadOutcome::TooLarge { .. }
+            ),
+            "a NUL past the 8 KiB probe must not flip TooLarge to NotText"
         );
     }
 

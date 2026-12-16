@@ -41,6 +41,8 @@ document and must stay DOC401.
 ## Consequences
 
 Excluded files produce no diagnostics, oversized unclaimed binaries are
-silent, and an oversized included binary is DOC006 rather than DOC401. The
-guard is not weakened: unclassified document-looking files and classified
-text documents over the limit still report DOC401 without a full read.
+silent, and an oversized included binary is DOC006 rather than DOC401 when
+its first 8 KiB contain a NUL. A NUL after the 8 KiB probe is not scanned
+(bounded read by design), so such a file can still be DOC401. The guard is
+not weakened: unclassified document-looking files and classified text
+documents over the limit still report DOC401 without a full read.
