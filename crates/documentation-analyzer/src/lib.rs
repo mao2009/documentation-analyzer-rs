@@ -124,30 +124,40 @@ pub fn analyze(
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
     for f in &files {
+        // #15: excluded paths are out of scope entirely. They are never
+        // opened and never diagnosed (no DOC401, no DOC010, no DOC006), so
+        // a contract exclusion cannot turn into a bogus size error.
+        if f.excluded {
+            continue;
+        }
         // Lane A: content is only read for classified documents.
         // Unclassified files are listed (rel + path) but never opened,
         // so binaries, images, and other non-documents cannot emit
-        // DOC006 noise. A metadata-only size check preserves DOC401 for
-        // huge unclassified blobs, and the content-free listing keeps
-        // DOC010 working in the rules pass (which keys off rel only).
+        // DOC006 noise. The metadata-only size guard applies only when
+        // the path looks like a document (Markdown under docs/ or a
+        // README): a huge unclaimed binary is not an oversized document
+        // (#15). The content-free listing keeps DOC010 working in the
+        // rules pass (which keys off rel only).
         if f.document_type.is_none() {
-            if let Some(size) = discovery::unclassified_size_over_guard(&f.path) {
-                diagnostics.push(Diagnostic {
-                    id: "DOC401".to_string(),
-                    severity: Severity::Error,
-                    message: "document exceeds 2 MiB size guard".to_string(),
-                    document_type: f.document_type.clone(),
-                    path: f.rel.clone(),
-                    line: None,
-                    column: None,
-                    contract_ref: None,
-                    expected: Some("<= 2097152 bytes".to_string()),
-                    actual: Some(format!("{size} bytes")),
-                    remediation: Some(
-                        "Split the document or request an explicit exception.".to_string(),
-                    ),
-                });
-                continue;
+            if discovery::looks_like_doc(&f.rel) {
+                if let Some(size) = discovery::unclassified_size_over_guard(&f.path) {
+                    diagnostics.push(Diagnostic {
+                        id: "DOC401".to_string(),
+                        severity: Severity::Error,
+                        message: "document exceeds 2 MiB size guard".to_string(),
+                        document_type: f.document_type.clone(),
+                        path: f.rel.clone(),
+                        line: None,
+                        column: None,
+                        contract_ref: None,
+                        expected: Some("<= 2097152 bytes".to_string()),
+                        actual: Some(format!("{size} bytes")),
+                        remediation: Some(
+                            "Split the document or request an explicit exception.".to_string(),
+                        ),
+                    });
+                    continue;
+                }
             }
             documents.push(AnalyzedDocument {
                 path: f.path.clone(),

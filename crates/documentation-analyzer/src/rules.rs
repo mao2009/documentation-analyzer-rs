@@ -5,6 +5,7 @@ use std::path::Path;
 
 use documentation_contract::Contract;
 
+use crate::discovery::looks_like_doc;
 use crate::markdown::{normalize_heading, strip_html_comments};
 use crate::{AnalyzedDocument, Diagnostic, Severity};
 
@@ -101,11 +102,6 @@ pub fn check_documents(
             }
         }
     }
-}
-
-fn looks_like_doc(rel: &str) -> bool {
-    rel.ends_with(".md")
-        && (rel.starts_with("docs/") || rel == "README.md" || rel == "README.ja.md")
 }
 
 fn check_one(
