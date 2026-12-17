@@ -36,6 +36,32 @@ pub struct ParsedMarkdown {
     /// stated before any heading (e.g. title + lead paragraph docs).
     pub preamble: String,
     pub code_spans: Vec<String>,
+    /// GFM tables outside code blocks, in document order. This is the shared
+    /// extraction foundation for contract-driven table checks (Lanes A/B/C);
+    /// it records structure only and never interprets cell values.
+    pub tables: Vec<Table>,
+}
+
+/// One GFM table. `heading` is the enclosing H2+ section title (alias
+/// resolution is the contract layer's job), or `None` when the table sits in
+/// the preamble before any section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Table {
+    pub heading: Option<String>,
+    /// 1-based line of the table's first row.
+    pub line: u32,
+    pub header: Vec<String>,
+    pub rows: Vec<TableRow>,
+}
+
+/// One body row of a table. `line` is 1-based. Cells keep the parsed inline
+/// text (escapes already resolved by pulldown-cmark), trimmed of surrounding
+/// whitespace; `cells.len()` may differ from the header length and that is
+/// deliberately preserved for the caller to diagnose.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableRow {
+    pub line: u32,
+    pub cells: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -340,6 +366,19 @@ pub fn parse_markdown(text: &str) -> ParsedMarkdown {
     let mut links: Vec<DocLink> = Vec::new();
     let mut images: Vec<DocLink> = Vec::new();
     let mut code_spans: Vec<String> = Vec::new();
+    let mut tables: Vec<Table> = Vec::new();
+    // Table assembly state: pulldown-cmark emits TableHead/TableRow/TableCell
+    // start/end events; text events inside a cell are accumulated verbatim.
+    struct TableBuilder {
+        heading: Option<String>,
+        line: u32,
+        header: Option<Vec<String>>,
+        rows: Vec<TableRow>,
+        row: Vec<String>,
+        row_line: u32,
+        cell: String,
+    }
+    let mut table: Option<TableBuilder> = None;
     let mut current_title: Option<String> = None;
     let mut current_level: u8 = 0;
     let mut current_body = String::new();
@@ -461,6 +500,9 @@ pub fn parse_markdown(text: &str) -> ParsedMarkdown {
                 }
             }
             Event::Text(t) => {
+                if let Some(tb) = table.as_mut() {
+                    tb.cell.push_str(&t);
+                }
                 if in_heading {
                     heading_text.push_str(&t);
                 } else if in_code_block {
@@ -470,11 +512,70 @@ pub fn parse_markdown(text: &str) -> ParsedMarkdown {
                     current_body.push(' ');
                 }
             }
+            Event::Start(Tag::Table(_)) => {
+                table = Some(TableBuilder {
+                    heading: current_title.clone(),
+                    line: line_of(range.start, body),
+                    header: None,
+                    rows: Vec::new(),
+                    row: Vec::new(),
+                    row_line: line_of(range.start, body),
+                    cell: String::new(),
+                });
+            }
+            Event::Start(Tag::TableRow) => {
+                if let Some(tb) = table.as_mut() {
+                    tb.row.clear();
+                    tb.row_line = line_of(range.start, body);
+                }
+            }
+            Event::Start(Tag::TableCell) => {
+                if let Some(tb) = table.as_mut() {
+                    tb.cell.clear();
+                }
+            }
+            Event::End(TagEnd::TableCell) => {
+                if let Some(tb) = table.as_mut() {
+                    tb.row.push(tb.cell.trim().to_string());
+                    tb.cell.clear();
+                }
+            }
+            Event::End(TagEnd::TableHead) => {
+                if let Some(tb) = table.as_mut() {
+                    tb.header = Some(std::mem::take(&mut tb.row));
+                }
+            }
+            Event::End(TagEnd::TableRow) => {
+                if let Some(tb) = table.as_mut() {
+                    tb.rows.push(TableRow {
+                        line: tb.row_line,
+                        cells: std::mem::take(&mut tb.row),
+                    });
+                }
+            }
+            Event::End(TagEnd::Table) => {
+                if let Some(mut tb) = table.take() {
+                    tables.push(Table {
+                        heading: tb.heading,
+                        line: tb.line,
+                        header: tb.header.take().unwrap_or_default(),
+                        rows: std::mem::take(&mut tb.rows),
+                    });
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some(tb) = table.as_mut() {
+                    tb.cell.push(' ');
+                }
+            }
             // Inline code: wrap in \0 sentinels so downstream checks can
             // exempt literal code spans (e.g. `TODO`) from placeholder
             // scans. Backticks are already stripped by the parser, so a
             // backtick scan could never work here (see DOC011 history).
             Event::Code(t) => {
+                if let Some(tb) = table.as_mut() {
+                    tb.cell.push_str(&t);
+                }
                 if in_heading {
                     heading_text.push_str(&t);
                 } else if in_code_block {
@@ -517,6 +618,7 @@ pub fn parse_markdown(text: &str) -> ParsedMarkdown {
         images,
         preamble: preamble.unwrap_or_default(),
         code_spans,
+        tables,
     }
 }
 
@@ -707,6 +809,68 @@ mod tests {
         );
         assert_eq!(parsed.images.len(), 1);
         assert_eq!(parsed.images[0].target, "assets/logo.png");
+    }
+
+    #[test]
+    fn tables_are_extracted_with_heading_and_lines() {
+        let md = "# Doc\n\n## Requirements\n\nintro\n\n| ID | State |\n|---|---|\n| FR-001 | DONE |\n| FR-002 | TODO |\n\n## Other\n\nno table\n";
+        let parsed = parse_markdown(md);
+        assert_eq!(parsed.tables.len(), 1);
+        let t = &parsed.tables[0];
+        assert_eq!(t.heading.as_deref(), Some("Requirements"));
+        assert_eq!(t.header, vec!["ID", "State"]);
+        assert_eq!(t.rows.len(), 2);
+        assert_eq!(t.rows[0].cells, vec!["FR-001", "DONE"]);
+        assert_eq!(t.rows[1].cells, vec!["FR-002", "TODO"]);
+        // Header row line is the table start; body rows carry their own line.
+        assert_eq!(t.line, 7);
+        assert_eq!(t.rows[0].line, 9);
+        assert!(t.rows[1].line > t.rows[0].line);
+    }
+
+    #[test]
+    fn table_in_code_fence_is_not_extracted() {
+        let md = "# Doc\n\n```md\n| ID | State |\n|---|---|\n| FR-001 | DONE |\n```\n";
+        assert!(parse_markdown(md).tables.is_empty());
+        // Unclosed fence swallows everything after it, tables included.
+        let unclosed = "# Doc\n\n```md\n| ID | State |\n|---|---|\n| FR-001 | DONE |\n";
+        assert!(parse_markdown(unclosed).tables.is_empty());
+    }
+
+    #[test]
+    fn table_cells_handle_escapes_japanese_inline_code_and_crlf() {
+        let md = "# Doc\r\n\r\n## T\r\n\r\n| ID | \u{8981}\u{4ef6} |\r\n|---|---|\r\n| `FR-001` | a \\| b |\r\n";
+        let parsed = parse_markdown(md);
+        assert_eq!(parsed.tables.len(), 1);
+        let t = &parsed.tables[0];
+        assert_eq!(t.header, vec!["ID", "\u{8981}\u{4ef6}"]);
+        // Inline code contributes its text; an escaped pipe stays one cell.
+        assert_eq!(t.rows[0].cells, vec!["FR-001", "a | b"]);
+    }
+
+    #[test]
+    fn ragged_table_rows_are_preserved_as_pulldown_emits_them() {
+        // pulldown-cmark pads a short row with empty cells and keeps extra
+        // ones. The extractor must not add its own normalization; the
+        // contract layer diagnoses an empty required cell, and an extra cell
+        // stays visible as a length mismatch.
+        let md = "# Doc\n\n## T\n\n| A | B | C |\n|---|---|---|\n| 1 | 2 |\n";
+        let parsed = parse_markdown(md);
+        assert_eq!(parsed.tables[0].rows[0].cells, vec!["1", "2", ""]);
+        // Extra cells are dropped by the parser as well, so a row can never
+        // be longer than the header: ragged-row diagnosis is limited to the
+        // empty-cell consequence, which is documented in the ADR.
+        let extra = "# Doc\n\n## T\n\n| A | B |\n|---|---|\n| 1 | 2 | 3 |\n";
+        let parsed_extra = parse_markdown(extra);
+        assert_eq!(parsed_extra.tables[0].rows[0].cells, vec!["1", "2"]);
+    }
+
+    #[test]
+    fn table_before_first_section_has_no_heading() {
+        let md = "# Doc\n\n| A | B |\n|---|---|\n| 1 | 2 |\n";
+        let parsed = parse_markdown(md);
+        assert_eq!(parsed.tables.len(), 1);
+        assert_eq!(parsed.tables[0].heading, None);
     }
 
     #[test]

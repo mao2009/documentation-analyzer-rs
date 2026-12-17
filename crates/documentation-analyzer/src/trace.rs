@@ -336,6 +336,9 @@ mod tests {
                 check_images: true,
                 ..Default::default()
             }),
+            markdown_tables: Vec::new(),
+            id_traceability: Vec::new(),
+            table_comparisons: Vec::new(),
         }
     }
 

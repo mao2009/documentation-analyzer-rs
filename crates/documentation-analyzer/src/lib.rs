@@ -12,6 +12,7 @@ pub mod git;
 pub mod markdown;
 pub mod overdoc;
 pub mod rules;
+pub mod tables;
 pub mod trace;
 pub mod verification;
 
@@ -248,6 +249,9 @@ pub fn analyze(
     rules::check_documents(root, contract, &documents, &mut diagnostics);
     adr::check_adr(contract, &documents, &mut diagnostics);
     trace::check_traceability(root, contract, &documents, &mut diagnostics);
+    tables::check_markdown_tables(contract, &documents, &mut diagnostics);
+    tables::check_id_traceability(contract, &documents, &mut diagnostics);
+    tables::check_table_comparisons(contract, &documents, &mut diagnostics);
     freshness::check_value_assertions(root, contract, &documents, &mut diagnostics);
     freshness::check(contract, &documents, &mut diagnostics);
     overdoc::check_over_documentation(contract, &documents, &mut diagnostics);
