@@ -37,6 +37,19 @@ Backward-compatible, OPTIONAL extensions; `schemaVersion` stays `1`.
    (`flag_removed_or_changed`): removal or any edit of a trusted rule flags,
    additions stay silent. No regex/glob inclusion solver is added (DOC-F07).
 
+## Alternatives
+
+- One `idTraceability` per definition table: rejected. It makes references to
+  IDs defined in another table look undefined, and each entry has its own
+  misleading completeness notion.
+- A heterogeneous-ID registry with automatic prefix routing: rejected as an
+  over-generalized type system; the configured definition set is the scope.
+- Document selection by glob or by content hash: deferred. A literal path is
+  the smallest form that removes the observed ambiguity without a new matching
+  language.
+- Expanding ID ranges inside the registry: deferred to a separate finite
+  grammar (DOC-F03) so no natural-language guess is introduced.
+
 ## Not decided here
 
 Range expansion, multi-ID extraction from one cell, and prefix scoping
