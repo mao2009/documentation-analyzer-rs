@@ -230,6 +230,23 @@ pub fn classify_single(raw: &str, scope: Option<&PrefixScope>) -> Single {
         return Single::Id(token);
     }
     let Some((prefix, tail)) = split_candidate(raw) else {
+        // A declared prefix immediately followed by a digit (`X002` when `X`
+        // is declared) is a clear ID typo, not prose: report it instead of
+        // dropping it. Ordinary words starting with the prefix (`Xray`) stay
+        // prose, and the longest declared prefix wins when they overlap.
+        if let Some(scope) = scope {
+            if let Some(p) = scope
+                .include
+                .iter()
+                .chain(scope.exclude.iter())
+                .filter(|p| raw.starts_with(p.as_str()))
+                .max_by_key(|p| p.len())
+            {
+                if raw[p.len()..].starts_with(|c: char| c.is_ascii_digit()) {
+                    return Single::Malformed(raw.to_string());
+                }
+            }
+        }
         return Single::Ignored;
     };
     let declared = scope.is_some_and(|s| {

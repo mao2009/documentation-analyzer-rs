@@ -1917,6 +1917,18 @@ mod tests {
                 needle: "malformed ID-like reference",
             },
             Case {
+                cell: "X-001, X002",
+                extra: scoped(),
+                ok: false,
+                needle: "malformed ID-like reference",
+            },
+            Case {
+                cell: "X002",
+                extra: scoped(),
+                ok: false,
+                needle: "malformed ID-like reference",
+            },
+            Case {
                 cell: "X-001〜Y-003",
                 extra: range_with_scope,
                 ok: false,
