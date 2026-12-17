@@ -480,6 +480,26 @@ pub fn check_id_traceability(
     documents: &[AnalyzedDocument],
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    check_id_traceability_with_budget(
+        contract,
+        documents,
+        diagnostics,
+        ids::MAX_TOTAL_EXPANDED_BYTES as u128,
+    );
+}
+
+/// Same pass with an explicit verification-wide byte budget. The budget is
+/// shared by every rule (diagnostics from all rules stay alive in the same
+/// vector), so it is created once here and never restored per rule. A
+/// parameter instead of a contract field keeps the public contract unchanged;
+/// tests use a small value to prove the accumulation without large data.
+fn check_id_traceability_with_budget(
+    contract: &Contract,
+    documents: &[AnalyzedDocument],
+    diagnostics: &mut Vec<Diagnostic>,
+    total_byte_budget: u128,
+) {
+    let mut total_bytes_budget = total_byte_budget;
     for trace in &contract.id_traceability {
         let contract_ref = format!("idTraceability[{}]", trace.id);
         // Registry: the union of every configured definition source. A
@@ -761,8 +781,32 @@ pub fn check_id_traceability(
                                 );
                                 continue;
                             }
+                            // Verification-wide budget: diagnostics from every
+                            // rule stay in the shared vector, so the per-rule
+                            // budget alone does not bound retention. Never
+                            // restored when a rule ends and checked before any
+                            // ID is generated.
+                            if planned_bytes > total_bytes_budget {
+                                push(
+                                    diagnostics,
+                                    "DOC305",
+                                    sel.doc.document_type.as_deref(),
+                                    &sel.doc.rel,
+                                    Some(row.line),
+                                    &contract_ref,
+                                    format!(
+                                        "id traceability ({}): ID range expansion exceeds the verification-wide byte budget of {} bytes; range is not expanded",
+                                        trace.id,
+                                        ids::MAX_TOTAL_EXPANDED_BYTES
+                                    ),
+                                    Some("verification-wide byte budget".to_string()),
+                                    Some(planned_bytes.to_string()),
+                                );
+                                continue;
+                            }
                             expansion_budget -= range.count();
                             expansion_bytes_budget -= planned_bytes;
+                            total_bytes_budget -= planned_bytes;
                             for id in range.expand() {
                                 referenced.insert(id.clone());
                                 if !defined.contains_key(&id) {
@@ -2026,6 +2070,61 @@ mod tests {
                 "excluded range IDs must not count ({id}): {diags:#?}"
             );
         }
+    }
+
+    #[test]
+    fn cross_rule_expansion_bytes_are_not_reset_per_rule() {
+        // Two rules each expand 10 IDs of 5 bytes (50 bytes). With a shared
+        // 60-byte verification budget the second rule must be rejected; if the
+        // budget were re-created per rule both would pass.
+        let contract = base(serde_json::json!({
+            "markdownTables": [
+                { "id": "d1", "documentType": "req", "heading": "Requirement List", "keyColumn": "ID" },
+                { "id": "d2", "documentType": "req", "heading": "Second List", "keyColumn": "ID" },
+                { "id": "r1", "documentType": "acceptance", "heading": "Acceptance Table", "keyColumn": "Requirement ID" }
+            ],
+            "idTraceability": [
+                {
+                    "id": "t1", "definitions": { "table": "d1", "column": "ID" },
+                    "references": [{ "table": "r1", "column": "Requirement ID" }],
+                    "referenceParsing": { "mode": "extract", "expandRanges": true }
+                },
+                {
+                    "id": "t2", "definitions": { "table": "d2", "column": "ID" },
+                    "references": [{ "table": "r1", "column": "Requirement ID" }],
+                    "referenceParsing": { "mode": "extract", "expandRanges": true }
+                }
+            ]
+        }));
+        let rows: String = (1..=10).map(|n| format!("| X-{n:03} |\n")).collect();
+        let documents = [
+            doc(
+                "docs/req.md",
+                "req",
+                &format!("# Requirements\n\n## Requirement List\n\n| ID |\n|---|\n{rows}\n## Second List\n\n| ID |\n|---|\n{rows}"),
+            ),
+            doc(
+                "docs/acceptance.md",
+                "acceptance",
+                "# Acceptance\n\n## Acceptance Table\n\n| Requirement ID |\n|---|\n| X-001〜010 |\n",
+            ),
+        ];
+        let mut diags = Vec::new();
+        check_id_traceability_with_budget(&contract, &documents, &mut diags, 60);
+        let global: Vec<&Diagnostic> = diags
+            .iter()
+            .filter(|d| d.message.contains("verification-wide byte budget"))
+            .collect();
+        assert_eq!(
+            global.len(),
+            1,
+            "exactly the second rule is rejected: {diags:#?}"
+        );
+        assert!(global[0].message.contains("t2"), "{:#?}", global[0]);
+        // A budget that fits both rules (100 bytes) keeps them both working.
+        let mut diags = Vec::new();
+        check_id_traceability_with_budget(&contract, &documents, &mut diags, 100);
+        assert!(diags.is_empty(), "{diags:#?}");
     }
 
     #[test]

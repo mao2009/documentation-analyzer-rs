@@ -40,6 +40,15 @@ pub const MAX_EXPANDED_IDS_PER_RULE: u128 = 100_000;
 /// internal policy, not a contract setting.
 pub const MAX_EXPANDED_BYTES_PER_RULE: usize = 16 * 1024 * 1024;
 
+/// Verification-wide cap on expanded ID text across ALL traceability rules
+/// (DOC-R41). Per-rule expansion sets are released, but the diagnostics they
+/// produce stay in one shared vector, so the per-rule budget alone does not
+/// bound retention. This is 4x the per-rule cap, so no registry that fits in
+/// four full rules is restricted, while cross-rule amplification is bounded.
+/// It limits range-expansion text, not the process's total memory (base
+/// documents, the contract and output buffers are outside it).
+pub const MAX_TOTAL_EXPANDED_BYTES: usize = 64 * 1024 * 1024;
+
 /// How a reference prefix is treated under the configured scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrefixClass {

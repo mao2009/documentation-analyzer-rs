@@ -85,9 +85,18 @@ Backward-compatible, OPTIONAL extensions; `schemaVersion` stays `1`.
   text: 1,000 IDs can carry a 20,000-byte prefix. 16 MiB leaves every plausible
   registry untouched (100,000 IDs at ~160 bytes still fit) while making the
   worst case finite and independent of the input size. It is an internal
-  constant, not a contract setting. A per-rule budget is enough because the
-  expanded set lives only for one rule's evaluation; contracts, rule counts and
-  documents are already size-bounded.
+  constant, not a contract setting. The per-rule budget bounds one rule's
+  generated text, but NOT retention: the expansion set is released when a rule
+  ends while the diagnostics it produced stay in one shared vector (an
+  undefined expanded ID is kept in both `message` and `actual`). A further
+  fixed verification-wide budget of 64 MiB (4x the per-rule cap) is therefore
+  shared by all rules, created once and never restored. It is checked with the
+  same checked arithmetic before any ID is generated; exceeding it is a DOC305
+  and the range is not expanded. 64 MiB keeps every registry that fits in four
+  full rules working, while bounding cross-rule amplification to roughly
+  128 MiB of retained expanded-ID text in the worst case. This bounds range
+  expansion text only -- not total process memory (base documents, contract and
+  output buffers are outside it).
 - An excluded prefix is never validated by the rule and never counts as a
   verified correspondence for `requireComplete`; the definition set is not
   shrunk, so the ID is still reported when it has no verified reference.
