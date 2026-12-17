@@ -31,6 +31,15 @@ pub const MAX_RANGE_IDS: u128 = 1_000;
 /// covering real traceability tables. See ADR 0011.
 pub const MAX_EXPANDED_IDS_PER_RULE: u128 = 100_000;
 
+/// Cumulative bytes of generated ID strings allowed per traceability rule
+/// (DOC-R39). The ID-count caps alone do not bound the generated text: a
+/// range keeps its source prefix and digit width, so 1,000 IDs with a very
+/// long prefix can be tens of megabytes. 16 MiB leaves every plausible real
+/// registry untouched (100,000 IDs x ~160 bytes still fits) while making the
+/// worst case finite and independent of the input document size. Fixed
+/// internal policy, not a contract setting.
+pub const MAX_EXPANDED_BYTES_PER_RULE: usize = 16 * 1024 * 1024;
+
 /// How a reference prefix is treated under the configured scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrefixClass {
@@ -153,6 +162,18 @@ pub struct RangeRef {
 impl RangeRef {
     pub fn count(&self) -> u128 {
         self.count
+    }
+
+    /// Bytes that [`RangeRef::expand`] would generate, or `None` on
+    /// arithmetic overflow. Every generated ID is
+    /// `prefix + "-" + zero-padded number`, so the cost is
+    /// `(prefix length + 1 + width) * count`; all steps are checked so an
+    /// absurd width or count is rejected instead of wrapping.
+    pub fn planned_bytes(&self) -> Option<u128> {
+        let per_id = (self.prefix.len() as u128)
+            .checked_add(1)?
+            .checked_add(self.width as u128)?;
+        per_id.checked_mul(self.count)
     }
 
     /// Expand in ascending order, zero-padded to the source digit width.
@@ -551,5 +572,23 @@ mod tests {
                 "the start ID must not be kept alone: {parsed:?}"
             );
         }
+    }
+
+    #[test]
+    fn planned_bytes_rejects_overflow() {
+        let sane = RangeRef {
+            prefix: "X".to_string(),
+            width: 3,
+            start: 1,
+            count: 1000,
+        };
+        assert_eq!(sane.planned_bytes(), Some(5 * 1000));
+        let huge = RangeRef {
+            prefix: "X".to_string(),
+            width: usize::MAX,
+            start: 0,
+            count: u128::MAX,
+        };
+        assert_eq!(huge.planned_bytes(), None);
     }
 }

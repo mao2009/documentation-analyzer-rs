@@ -566,6 +566,7 @@ pub fn check_id_traceability(
         let expand_ranges = parsing.is_some_and(|p| p.expand_ranges);
         let scope = trace.prefix_scope.as_ref();
         let mut expansion_budget = ids::MAX_EXPANDED_IDS_PER_RULE;
+        let mut expansion_bytes_budget = ids::MAX_EXPANDED_BYTES_PER_RULE as u128;
 
         let mut referenced: BTreeSet<String> = BTreeSet::new();
         for reference in &trace.references {
@@ -659,9 +660,11 @@ pub fn check_id_traceability(
                                 }
                                 // Explicitly excluded: never validated here and
                                 // never reported as verified by this rule.
-                                ids::PrefixClass::Excluded => {
-                                    referenced.insert(id);
-                                }
+                                // Explicitly excluded: never validated here and
+                                // never counted as a verified correspondence
+                                // for requireComplete (DOC-R40). The definition
+                                // set itself is not shrunk.
+                                ids::PrefixClass::Excluded => {}
                                 ids::PrefixClass::Unknown => {
                                     push(
                                         diagnostics,
@@ -699,6 +702,29 @@ pub fn check_id_traceability(
                                 );
                                 continue;
                             }
+                            // Explicitly excluded: never validated by this
+                            // rule and never counted as a verified
+                            // correspondence (DOC-R40), so do not expand it.
+                            if class == ids::PrefixClass::Excluded {
+                                continue;
+                            }
+                            let Some(planned_bytes) = range.planned_bytes() else {
+                                push(
+                                    diagnostics,
+                                    "DOC305",
+                                    sel.doc.document_type.as_deref(),
+                                    &sel.doc.rel,
+                                    Some(row.line),
+                                    &contract_ref,
+                                    format!(
+                                        "id traceability ({}): ID range size computation overflowed; range is not expanded",
+                                        trace.id
+                                    ),
+                                    Some("representable range size".to_string()),
+                                    Some("overflow".to_string()),
+                                );
+                                continue;
+                            };
                             if range.count() > expansion_budget {
                                 push(
                                     diagnostics,
@@ -717,11 +743,29 @@ pub fn check_id_traceability(
                                 );
                                 continue;
                             }
+                            if planned_bytes > expansion_bytes_budget {
+                                push(
+                                    diagnostics,
+                                    "DOC305",
+                                    sel.doc.document_type.as_deref(),
+                                    &sel.doc.rel,
+                                    Some(row.line),
+                                    &contract_ref,
+                                    format!(
+                                        "id traceability ({}): ID range expansion exceeds the cumulative byte limit of {} bytes for this rule",
+                                        trace.id,
+                                        ids::MAX_EXPANDED_BYTES_PER_RULE
+                                    ),
+                                    Some("cumulative expansion byte limit".to_string()),
+                                    Some(planned_bytes.to_string()),
+                                );
+                                continue;
+                            }
                             expansion_budget -= range.count();
+                            expansion_bytes_budget -= planned_bytes;
                             for id in range.expand() {
                                 referenced.insert(id.clone());
-                                if class == ids::PrefixClass::Included && !defined.contains_key(&id)
-                                {
+                                if !defined.contains_key(&id) {
                                     push(
                                         diagnostics,
                                         "DOC305",
@@ -1959,10 +2003,43 @@ mod tests {
                 .any(|d| d.message.contains("defined ID 'X-001' has no reference")),
             "excluded prefixes must stay in the required definition set: {diags:#?}"
         );
+        // DOC-R40: an excluded reference is not a verified correspondence, so
+        // it does not satisfy requireComplete; the definition itself stays.
         assert!(
-            !diags
+            diags
                 .iter()
                 .any(|d| d.message.contains("defined ID 'Y-001' has no reference")),
+            "excluded reference must not count as correspondence: {diags:#?}"
+        );
+    }
+
+    #[test]
+    fn excluded_range_reference_does_not_satisfy_require_complete() {
+        let mut extra = scoped();
+        extra["referenceParsing"] = extract_ranges()["referenceParsing"].clone();
+        let diags = run_trace(extra, true, &["X-001", "Y-001", "Y-002"], &["Y-001〜002"]);
+        for id in ["Y-001", "Y-002"] {
+            assert!(
+                diags.iter().any(|d| d
+                    .message
+                    .contains(&format!("defined ID '{id}' has no reference"))),
+                "excluded range IDs must not count ({id}): {diags:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn range_byte_budget_rejects_before_expansion() {
+        // 1,000 IDs is within every ID cap, but a 20,000-byte prefix makes the
+        // generated text exceed the per-rule byte budget. Computing the plan
+        // needs no large allocation.
+        let prefix = "X".repeat(20_000);
+        let cell = format!("{prefix}-0000〜0999");
+        let diags = run_trace(extract_ranges(), false, &[], &[cell.as_str()]);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("cumulative byte limit")),
             "{diags:#?}"
         );
     }

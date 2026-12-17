@@ -76,6 +76,22 @@ Backward-compatible, OPTIONAL extensions; `schemaVersion` stays `1`.
    (`flag_removed_or_changed`): removal or any edit of a trusted rule flags,
    additions stay silent. No regex/glob inclusion solver is added (DOC-F07).
 
+## Resource limits and correspondence
+
+- ID count caps stay 1,000 per range and 100,000 per traceability rule. In
+  addition, the bytes the expansion would generate are computed before
+  expanding with checked arithmetic, `(prefix + 1 + width) * count`, and a
+  fixed per-rule budget of 16 MiB is enforced. Counts alone cannot bound the
+  text: 1,000 IDs can carry a 20,000-byte prefix. 16 MiB leaves every plausible
+  registry untouched (100,000 IDs at ~160 bytes still fit) while making the
+  worst case finite and independent of the input size. It is an internal
+  constant, not a contract setting. A per-rule budget is enough because the
+  expanded set lives only for one rule's evaluation; contracts, rule counts and
+  documents are already size-bounded.
+- An excluded prefix is never validated by the rule and never counts as a
+  verified correspondence for `requireComplete`; the definition set is not
+  shrunk, so the ID is still reported when it has no verified reference.
+
 ## Alternatives
 
 - One `idTraceability` per definition table: rejected. It makes references to
