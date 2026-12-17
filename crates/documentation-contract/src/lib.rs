@@ -282,6 +282,11 @@ pub struct MarkdownTable {
     #[serde(rename = "documentType")]
     pub document_type: String,
     pub heading: String,
+    /// Optional repository-relative document path that narrows selection.
+    /// Literal path only; when absent the heading must be unique across all
+    /// documents of the documentType.
+    #[serde(default)]
+    pub document: Option<String>,
     /// Column whose values must be unique and non-empty across rows.
     #[serde(rename = "keyColumn", default)]
     pub key_column: Option<String>,
@@ -346,6 +351,26 @@ pub struct IdColumnRef {
     pub column: String,
 }
 
+/// One or many definition sources. The single-object form is the original
+/// contract and keeps working unchanged; the array form lets an ID registry
+/// be split across several tables. Empty arrays and duplicate table/column
+/// pairs are load errors, never silently merged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum IdColumnRefs {
+    One(IdColumnRef),
+    Many(Vec<IdColumnRef>),
+}
+
+impl IdColumnRefs {
+    pub fn as_slice(&self) -> &[IdColumnRef] {
+        match self {
+            IdColumnRefs::One(r) => std::slice::from_ref(r),
+            IdColumnRefs::Many(rs) => rs,
+        }
+    }
+}
+
 /// ID definition/reference traceability (ADR 0010): values in `definitions`
 /// form the registry; every value in `references` must be registered. With
 /// `requireComplete`, every defined ID must also be referenced at least once.
@@ -355,7 +380,7 @@ pub struct IdColumnRef {
 #[serde(deny_unknown_fields)]
 pub struct IdTraceability {
     pub id: String,
-    pub definitions: IdColumnRef,
+    pub definitions: IdColumnRefs,
     pub references: Vec<IdColumnRef>,
     #[serde(rename = "requireComplete", default)]
     pub require_complete: bool,
@@ -729,6 +754,21 @@ pub fn validate_contract(contract: &Contract) -> Result<(), ContractError> {
                     table.id
                 )));
             }
+            if let Some(path) = &table.document {
+                if path.trim().is_empty() {
+                    return Err(ContractError::Invalid(format!(
+                        "markdownTable '{}' document must not be empty",
+                        table.id
+                    )));
+                }
+                reject_unsafe_pattern(&format!("markdownTable '{}' document", table.id), path)?;
+                if path.chars().any(|ch| matches!(ch, '*' | '?' | '[' | '{')) {
+                    return Err(ContractError::Invalid(format!(
+                        "markdownTable '{}' document '{}' must be a literal path, not a glob",
+                        table.id, path
+                    )));
+                }
+            }
             let mut columns = std::collections::HashSet::new();
             for name in &table.required_columns {
                 if name.trim().is_empty() {
@@ -857,7 +897,27 @@ pub fn validate_contract(contract: &Contract) -> Result<(), ContractError> {
                     trace.id
                 )));
             }
-            for (role, col) in std::iter::once(("definitions", &trace.definitions))
+            let defs = trace.definitions.as_slice();
+            if defs.is_empty() {
+                return Err(ContractError::Invalid(format!(
+                    "idTraceability '{}' definitions must not be empty",
+                    trace.id
+                )));
+            }
+            {
+                let mut seen = std::collections::HashSet::new();
+                for d in defs {
+                    if !seen.insert((d.table.as_str(), d.column.as_str())) {
+                        return Err(ContractError::Invalid(format!(
+                            "idTraceability '{}' repeats definition '{}.{}'",
+                            trace.id, d.table, d.column
+                        )));
+                    }
+                }
+            }
+            for (role, col) in defs
+                .iter()
+                .map(|d| ("definitions", d))
                 .chain(trace.references.iter().map(|r| ("references", r)))
             {
                 if col.column.trim().is_empty() {
@@ -1277,5 +1337,68 @@ mod tests {
         // Mixed ASCII alphanumeric / underscore also match exactly.
         assert_ne!(placeholder_key("TODO_X"), placeholder_key("todo_x"));
         assert_ne!(placeholder_key("A1"), placeholder_key("a1"));
+    }
+
+    #[test]
+    fn markdown_table_extensions_validate() {
+        let base = serde_json::json!({
+            "schemaVersion": 1,
+            "documentTypes": [{ "name": "req", "paths": ["docs/req.md"] }],
+            "markdownTables": [{ "id": "t", "documentType": "req", "heading": "H", "keyColumn": "ID" }]
+        });
+        let with_trace = |definitions: serde_json::Value, document: serde_json::Value| {
+            let mut c = base.clone();
+            if !document.is_null() {
+                c["markdownTables"][0]["document"] = document;
+            }
+            c["idTraceability"] = serde_json::json!([{
+                "id": "a", "definitions": definitions,
+                "references": [{ "table": "t", "column": "ID" }]
+            }]);
+            serde_json::from_value::<Contract>(c).expect("deserializes")
+        };
+        // Both the original single-object form and the array form validate.
+        assert!(validate_contract(&with_trace(
+            serde_json::json!({ "table": "t", "column": "ID" }),
+            serde_json::Value::Null
+        ))
+        .is_ok());
+        assert!(validate_contract(&with_trace(
+            serde_json::json!([{ "table": "t", "column": "ID" }]),
+            serde_json::Value::Null
+        ))
+        .is_ok());
+        // An empty definition array is a load error, never an empty registry.
+        let err = validate_contract(&with_trace(serde_json::json!([]), serde_json::Value::Null))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must not be empty"), "unexpected: {err}");
+        // The same table/column pair twice is contradictory, not merged.
+        let err = validate_contract(&with_trace(
+            serde_json::json!([
+                { "table": "t", "column": "ID" },
+                { "table": "t", "column": "ID" }
+            ]),
+            serde_json::Value::Null,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("repeats definition"), "unexpected: {err}");
+        // The document selector is a literal, in-repository path.
+        for bad in ["docs/*.md", "../x.md", "/abs/x.md", "  "] {
+            assert!(
+                validate_contract(&with_trace(
+                    serde_json::json!({ "table": "t", "column": "ID" }),
+                    serde_json::json!(bad)
+                ))
+                .is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        assert!(validate_contract(&with_trace(
+            serde_json::json!({ "table": "t", "column": "ID" }),
+            serde_json::json!("docs/req.md")
+        ))
+        .is_ok());
     }
 }

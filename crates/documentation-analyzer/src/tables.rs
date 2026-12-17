@@ -48,6 +48,11 @@ fn select<'a>(
         if doc.document_type.as_deref() != Some(cfg.document_type.as_str()) {
             continue;
         }
+        if let Some(wanted_path) = &cfg.document {
+            if doc.rel != *wanted_path {
+                continue;
+            }
+        }
         for table in &doc.parsed.tables {
             if table.heading.as_deref().map(normalize_heading).as_deref() == Some(want.as_str()) {
                 found.push(Selected { doc, table });
@@ -56,13 +61,23 @@ fn select<'a>(
     }
     match found.len() {
         0 => Err(format!(
-            "target table not found (documentType '{}', heading '{}')",
-            cfg.document_type, cfg.heading
+            "target table not found (documentType '{}', heading '{}'{} )",
+            cfg.document_type,
+            cfg.heading,
+            cfg.document
+                .as_ref()
+                .map(|d| format!(", document '{d}'"))
+                .unwrap_or_default()
         )),
         1 => Ok(found.pop().expect("one match")),
         n => Err(format!(
-            "target table is ambiguous: {n} tables match documentType '{}', heading '{}'",
-            cfg.document_type, cfg.heading
+            "target table is ambiguous: {n} tables match documentType '{}', heading '{}'{}",
+            cfg.document_type,
+            cfg.heading,
+            cfg.document
+                .as_ref()
+                .map(|d| format!(", document '{d}'"))
+                .unwrap_or_default()
         )),
     }
 }
@@ -466,67 +481,82 @@ pub fn check_id_traceability(
 ) {
     for trace in &contract.id_traceability {
         let contract_ref = format!("idTraceability[{}]", trace.id);
-        let Some(def) = select_by_id(contract, &trace.definitions.table, documents) else {
-            continue;
-        };
-        let Some(def_idx) = column_index(&def.table.header, &trace.definitions.column) else {
-            push(
-                diagnostics,
-                "DOC305",
-                def.doc.document_type.as_deref(),
-                &def.doc.rel,
-                Some(def.table.line),
-                &contract_ref,
-                format!(
-                    "id traceability ({}): definition column '{}' is absent from table '{}'",
-                    trace.id,
-                    trace.definitions.column.trim(),
-                    trace.definitions.table
-                ),
-                Some(trace.definitions.column.trim().to_string()),
-                Some("absent".to_string()),
-            );
-            continue;
-        };
-
-        let mut defined: BTreeMap<String, u32> = BTreeMap::new();
-        for row in &def.table.rows {
-            let value = row.cells.get(def_idx).map(|c| c.trim()).unwrap_or("");
-            if value.is_empty() {
+        // Registry: the union of every configured definition source. A
+        // source that cannot be selected or lacks its column makes the
+        // registry incomplete, which is never treated as a complete (or
+        // empty) registry.
+        let mut defined: BTreeMap<String, (String, u32, String)> = BTreeMap::new();
+        let mut registry_complete = true;
+        for source in trace.definitions.as_slice() {
+            let Some(def) = select_by_id(contract, &source.table, documents) else {
+                registry_complete = false;
+                continue;
+            };
+            let Some(def_idx) = column_index(&def.table.header, &source.column) else {
+                registry_complete = false;
                 push(
                     diagnostics,
                     "DOC305",
                     def.doc.document_type.as_deref(),
                     &def.doc.rel,
-                    Some(row.line),
+                    Some(def.table.line),
                     &contract_ref,
                     format!(
-                        "id traceability ({}): empty definition in column '{}'",
+                        "id traceability ({}): definition column '{}' is absent from table '{}'",
                         trace.id,
-                        trace.definitions.column.trim()
+                        source.column.trim(),
+                        source.table
                     ),
-                    Some("defined ID".to_string()),
-                    Some("empty".to_string()),
+                    Some(source.column.trim().to_string()),
+                    Some("absent".to_string()),
                 );
                 continue;
-            }
-            if let Some(first) = defined.get(value) {
-                push(
-                    diagnostics,
-                    "DOC305",
-                    def.doc.document_type.as_deref(),
-                    &def.doc.rel,
-                    Some(row.line),
-                    &contract_ref,
-                    format!(
-                        "id traceability ({}): duplicate definition '{value}' (first at line {first})",
-                        trace.id
-                    ),
-                    Some("unique definition".to_string()),
-                    Some(value.to_string()),
-                );
-            } else {
-                defined.insert(value.to_string(), row.line);
+            };
+            for row in &def.table.rows {
+                let value = row.cells.get(def_idx).map(|c| c.trim()).unwrap_or("");
+                if value.is_empty() {
+                    push(
+                        diagnostics,
+                        "DOC305",
+                        def.doc.document_type.as_deref(),
+                        &def.doc.rel,
+                        Some(row.line),
+                        &contract_ref,
+                        format!(
+                            "id traceability ({}): empty definition in column '{}'",
+                            trace.id,
+                            source.column.trim()
+                        ),
+                        Some("defined ID".to_string()),
+                        Some("empty".to_string()),
+                    );
+                    continue;
+                }
+                if let Some((first_path, first_line, first_where)) = defined.get(value) {
+                    push(
+                        diagnostics,
+                        "DOC305",
+                        def.doc.document_type.as_deref(),
+                        &def.doc.rel,
+                        Some(row.line),
+                        &contract_ref,
+                        format!(
+                            "id traceability ({}): duplicate definition '{value}' at {}:{} (first at {first_path}:{first_line} {first_where})",
+                            trace.id, def.doc.rel, row.line
+                        ),
+                        Some("unique definition".to_string()),
+                        Some(value.to_string()),
+                    );
+                } else {
+                    defined.insert(
+                        value.to_string(),
+                        (
+                            def.doc.rel.clone(),
+                            row.line,
+                            format!("{}.{}", source.table, source.column.trim()),
+                        ),
+                    );
+                }
             }
         }
 
@@ -569,10 +599,8 @@ pub fn check_id_traceability(
                         Some(row.line),
                         &contract_ref,
                         format!(
-                            "id traceability ({}): undefined reference '{value}' (not defined in '{}' column '{}')",
-                            trace.id,
-                            trace.definitions.table,
-                            trace.definitions.column.trim()
+                            "id traceability ({}): undefined reference '{value}' (not defined in the configured definition registry)",
+                            trace.id
                         ),
                         Some("defined ID".to_string()),
                         Some(value.to_string()),
@@ -582,23 +610,42 @@ pub fn check_id_traceability(
         }
 
         if trace.require_complete {
-            for (value, line) in &defined {
-                if !referenced.contains(value) {
-                    push(
-                        diagnostics,
-                        "DOC305",
-                        def.doc.document_type.as_deref(),
-                        &def.doc.rel,
-                        Some(*line),
-                        &contract_ref,
-                        format!(
-                            "id traceability ({}): defined ID '{value}' has no reference",
-                            trace.id
-                        ),
-                        Some("at least one reference".to_string()),
-                        Some("none".to_string()),
-                    );
+            if registry_complete {
+                for (value, (path, line, _)) in &defined {
+                    if !referenced.contains(value) {
+                        push(
+                            diagnostics,
+                            "DOC305",
+                            None,
+                            path,
+                            Some(*line),
+                            &contract_ref,
+                            format!(
+                                "id traceability ({}): defined ID '{value}' has no reference",
+                                trace.id
+                            ),
+                            Some("at least one reference".to_string()),
+                            Some("none".to_string()),
+                        );
+                    }
                 }
+            } else {
+                // An incomplete registry cannot prove complete coverage:
+                // never let it look like an empty (fully covered) one.
+                push(
+                    diagnostics,
+                    "DOC305",
+                    None,
+                    ".",
+                    None,
+                    &contract_ref,
+                    format!(
+                        "id traceability ({}): definition registry incomplete (a configured table or column could not be verified); requireComplete is not evaluated",
+                        trace.id
+                    ),
+                    Some("complete definition registry".to_string()),
+                    Some("incomplete".to_string()),
+                );
             }
         }
     }
@@ -1179,6 +1226,125 @@ mod tests {
         let diags = run_a(&c, &docs);
         assert_eq!(ids(&diags), vec!["DOC304"], "{diags:#?}");
         assert!(diags[0].message.contains("empty key cell"));
+    }
+
+    #[test]
+    fn multiple_definition_tables_form_one_registry() {
+        let c = base(serde_json::json!({
+            "markdownTables": [
+                { "id": "defs-a", "documentType": "req", "heading": "Requirement List", "keyColumn": "ID" },
+                { "id": "defs-b", "documentType": "req", "heading": "Second List", "keyColumn": "ID" },
+                { "id": "refs", "documentType": "acceptance", "heading": "Acceptance Table", "keyColumn": "Requirement ID" }
+            ],
+            "idTraceability": [{
+                "id": "trace",
+                "definitions": [
+                    { "table": "defs-a", "column": "ID" },
+                    { "table": "defs-b", "column": "ID" }
+                ],
+                "references": [{ "table": "refs", "column": "Requirement ID" }]
+            }]
+        }));
+        let req = "# Requirements\n\n## Requirement List\n\n| ID |\n|---|\n| X-001 |\n\n## Second List\n\n| ID |\n|---|\n| X-002 |\n";
+        let acc = "# Acceptance\n\n## Acceptance Table\n\n| Requirement ID |\n|---|\n| X-002 |\n";
+        let docs = [
+            doc("docs/req.md", "req", req),
+            doc("docs/acceptance.md", "acceptance", acc),
+        ];
+        assert!(run_b(&c, &docs).is_empty(), "{:#?}", run_b(&c, &docs));
+    }
+
+    #[test]
+    fn cross_table_duplicate_definition_is_doc305_with_both_locations() {
+        let c = base(serde_json::json!({
+            "markdownTables": [
+                { "id": "defs-a", "documentType": "req", "heading": "Requirement List", "keyColumn": "ID" },
+                { "id": "defs-b", "documentType": "req", "heading": "Second List", "keyColumn": "ID" }
+            ],
+            "idTraceability": [{
+                "id": "trace",
+                "definitions": [
+                    { "table": "defs-a", "column": "ID" },
+                    { "table": "defs-b", "column": "ID" }
+                ],
+                "references": [{ "table": "defs-a", "column": "ID" }]
+            }]
+        }));
+        let req = "# Requirements\n\n## Requirement List\n\n| ID |\n|---|\n| X-001 |\n\n## Second List\n\n| ID |\n|---|\n| X-001 |\n";
+        let docs = [doc("docs/req.md", "req", req)];
+        let diags = run_b(&c, &docs);
+        assert_eq!(ids(&diags), vec!["DOC305"], "{diags:#?}");
+        assert!(diags[0].message.contains("duplicate definition 'X-001'"));
+        assert!(diags[0].message.contains("first at docs/req.md:"));
+    }
+
+    #[test]
+    fn incomplete_registry_never_looks_complete() {
+        let c = base(serde_json::json!({
+            "markdownTables": [
+                { "id": "defs-a", "documentType": "req", "heading": "Requirement List", "keyColumn": "ID" }
+            ],
+            "idTraceability": [{
+                "id": "trace",
+                "definitions": [
+                    { "table": "defs-a", "column": "ID" },
+                    { "table": "defs-missing", "column": "ID" }
+                ],
+                "references": [{ "table": "defs-a", "column": "ID" }],
+                "requireComplete": true
+            }]
+        }));
+        // defs-missing is not declared, so its table cannot be selected.
+        let req = "# Requirements\n\n## Requirement List\n\n| ID |\n|---|\n| X-001 |\n";
+        let docs = [doc("docs/req.md", "req", req)];
+        let diags = run_b(&c, &docs);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("definition registry incomplete")),
+            "{diags:#?}"
+        );
+        assert!(
+            !diags.iter().any(|d| d.message.contains("has no reference")),
+            "incomplete registry must not be reported as uncovered: {diags:#?}"
+        );
+    }
+
+    #[test]
+    fn document_path_disambiguates_same_heading() {
+        let body = "# Doc\n\n## Requirement List\n\n| ID |\n|---|\n| X-001 |\n";
+        let docs = [doc("docs/a.md", "req", body), doc("docs/b.md", "req", body)];
+        // No document path: the heading matches two tables -> ambiguous.
+        let ambiguous = base(serde_json::json!({
+            "markdownTables": [{
+                "id": "t", "documentType": "req", "heading": "Requirement List", "keyColumn": "ID"
+            }]
+        }));
+        assert!(run_a(&ambiguous, &docs)
+            .iter()
+            .any(|d| d.message.contains("ambiguous")));
+        // Explicit document path narrows to exactly one table.
+        let narrowed = base(serde_json::json!({
+            "markdownTables": [{
+                "id": "t", "documentType": "req", "heading": "Requirement List",
+                "document": "docs/b.md", "keyColumn": "ID"
+            }]
+        }));
+        assert!(
+            run_a(&narrowed, &docs).is_empty(),
+            "{:#?}",
+            run_a(&narrowed, &docs)
+        );
+        // A path that matches no document is an error, never a pass.
+        let missing = base(serde_json::json!({
+            "markdownTables": [{
+                "id": "t", "documentType": "req", "heading": "Requirement List",
+                "document": "docs/none.md", "keyColumn": "ID"
+            }]
+        }));
+        assert!(run_a(&missing, &docs)
+            .iter()
+            .any(|d| d.message.contains("target table not found")));
     }
 
     // ---- Lane B ----
