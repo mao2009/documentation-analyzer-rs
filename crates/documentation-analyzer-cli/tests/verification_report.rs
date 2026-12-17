@@ -727,3 +727,79 @@ fn legacy_text_format_is_unchanged() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "OK: no diagnostics\n");
 }
+
+/// DOC-R1 at the CLI boundary: a candidate contract that deletes the
+/// Markdown-table rules still passes ordinary document validation, so only
+/// the trusted-contract comparison can reject it. Exit code 1 and a DOC202
+/// naming the removed rule are required.
+#[test]
+fn weakened_markdown_table_contract_fails_via_cli() {
+    require_git();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    init_repo(root);
+    let trusted_contract = r#"{
+      "schemaVersion": 1,
+      "documentTypes": [{ "name": "req", "paths": ["docs/req.md"] }],
+      "markdownTables": [{
+        "id": "reqs", "documentType": "req", "heading": "Requirements",
+        "keyColumn": "ID", "requiredColumns": ["ID", "Status"],
+        "columns": {
+          "ID": { "pattern": "^FR-[0-9]{3}$" },
+          "Status": { "enum": ["IMPLEMENTED", "NOT_IMPLEMENTED"] }
+        }
+      }],
+      "idTraceability": [{
+        "id": "trace", "definitions": { "table": "reqs", "column": "ID" },
+        "references": [{ "table": "reqs", "column": "ID" }]
+      }]
+    }"#;
+    // Candidate: the rules are gone, so document validation has nothing to
+    // enforce and passes on its own.
+    let weakened = r#"{
+      "schemaVersion": 1,
+      "documentTypes": [{ "name": "req", "paths": ["docs/req.md"] }]
+    }"#;
+    write(root, "documentation.contract.json", weakened);
+    write(
+        root,
+        "docs/req.md",
+        "# Requirements\n\n## Requirements\n\n| ID | Status |\n|---|---|\n| FR-001 | IMPLEMENTED |\n",
+    );
+    commit_all(root, "candidate with rules removed");
+    write(root, "trusted.json", trusted_contract);
+    let trusted = root.join("trusted.json");
+
+    let out = check(
+        root,
+        &[
+            "--base",
+            "HEAD",
+            "--trusted-contract",
+            trusted.to_str().unwrap(),
+            "--format",
+            "json-report",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "weakening must exit 1");
+    let r = report(&out);
+    assert_eq!(r["verification"]["outcome"], "fail");
+    assert_eq!(check_entry(&r, "trusted-contract")["result"], "fail");
+    let messages: Vec<&str> = r["diagnostics"]
+        .as_array()
+        .expect("diagnostics")
+        .iter()
+        .filter(|d| d["id"] == "DOC202")
+        .filter_map(|d| d["message"].as_str())
+        .collect();
+    assert!(
+        messages.iter().any(|m| m.contains("markdownTable 'reqs'")),
+        "expected a DOC202 naming the removed table rule, got: {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("idTraceability 'trace'")),
+        "expected a DOC202 naming the removed trace rule, got: {messages:?}"
+    );
+}

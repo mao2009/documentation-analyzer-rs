@@ -139,6 +139,9 @@ mod tests {
             }),
             value_assertions: Vec::new(),
             freshness: None,
+            markdown_tables: Vec::new(),
+            id_traceability: Vec::new(),
+            table_comparisons: Vec::new(),
         }
     }
 

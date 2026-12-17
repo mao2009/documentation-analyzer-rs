@@ -480,6 +480,37 @@ pub fn check_against_trusted(
             }
         }
     }
+    // DOC202: Markdown-table structured-data rules (ADR 0010). Same
+    // fail-closed policy as valueAssertions: removing a rule drops an
+    // obligation, and ANY edit to a surviving rule changes what is verified
+    // (target document/table/column, key, required column, pattern, enum,
+    // required, requireComplete, requireValue, column mapping). Deciding
+    // whether an edit is a pure tightening would need regex/glob inclusion
+    // reasoning, which is deliberately out of scope: an unprovable change
+    // flags and goes to the existing Owner approval flow. Indirect weakening
+    // is covered because the referenced markdownTable entry itself also
+    // flags on any change. Additions only add checks and stay silent.
+    flag_removed_or_changed(
+        "markdownTable",
+        &trusted.markdown_tables,
+        &candidate.markdown_tables,
+        |t| &t.id,
+        diagnostics,
+    );
+    flag_removed_or_changed(
+        "idTraceability",
+        &trusted.id_traceability,
+        &candidate.id_traceability,
+        |t| &t.id,
+        diagnostics,
+    );
+    flag_removed_or_changed(
+        "tableComparison",
+        &trusted.table_comparisons,
+        &candidate.table_comparisons,
+        |t| &t.id,
+        diagnostics,
+    );
     // DOC202: freshness (ADR 0007). Enabling either check only adds
     // diagnostics (tightening, silent); disabling a previously enabled
     // check weakens and flags. Entry points are reachability roots: ADDING
@@ -639,6 +670,40 @@ fn effective_banned_placeholders(opt: &Option<Vec<String>>) -> Vec<String> {
     match opt {
         None => default_banned_placeholders(),
         Some(list) => list.clone(),
+    }
+}
+
+/// Flag removed or changed entries of an id-keyed contract array.
+///
+/// Conservative by construction: exact equality only, so a change that might
+/// be a tightening still flags (Owner approval decides). This deliberately
+/// avoids any regex/glob inclusion solver. Additions are silent because an
+/// extra rule can only add diagnostics. Cross-rule weakening is covered
+/// because every rule that changes -- including a referenced table -- flags.
+fn flag_removed_or_changed<T: PartialEq>(
+    label: &str,
+    trusted: &[T],
+    candidate: &[T],
+    id_of: impl Fn(&T) -> &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for t in trusted {
+        match candidate.iter().find(|c| id_of(c) == id_of(t)) {
+            None => diagnostics.push(mk_relax(
+                "DOC202",
+                id_of(t),
+                format!("{label} '{}' was removed from the contract", id_of(t)),
+            )),
+            Some(c) if c != t => diagnostics.push(mk_relax(
+                "DOC202",
+                id_of(t),
+                format!(
+                    "{label} '{}' was changed (target or constraint may be weakened)",
+                    id_of(t)
+                ),
+            )),
+            Some(_) => {}
+        }
     }
 }
 
@@ -2026,6 +2091,332 @@ mod tests {
         assert!(
             diags.is_empty(),
             "identical non-ASCII token must stay silent, got: {diags:?}"
+        );
+    }
+
+    // ---- ADR 0010: Markdown-table structured-data rules (DOC-R1) ----
+
+    fn table_contract(
+        tables: serde_json::Value,
+        traces: serde_json::Value,
+        comparisons: serde_json::Value,
+    ) -> Contract {
+        serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "documentTypes": [
+                { "name": "req", "paths": ["docs/req.md"] },
+                { "name": "acc", "paths": ["docs/acc.md"] }
+            ],
+            "markdownTables": tables,
+            "idTraceability": traces,
+            "tableComparisons": comparisons
+        }))
+        .expect("table contract")
+    }
+
+    fn base_table() -> serde_json::Value {
+        json!({
+            "id": "reqs", "documentType": "req", "heading": "Requirements",
+            "keyColumn": "ID", "requiredColumns": ["ID", "Status"],
+            "columns": {
+                "ID": { "pattern": "^FR-[0-9]{3}$" },
+                "Status": { "enum": ["IMPLEMENTED", "NOT_IMPLEMENTED"], "required": true }
+            }
+        })
+    }
+
+    fn base_trace() -> serde_json::Value {
+        json!({
+            "id": "trace",
+            "definitions": { "table": "reqs", "column": "ID" },
+            "references": [{ "table": "acc", "column": "Requirement ID" }],
+            "requireComplete": true
+        })
+    }
+
+    fn base_comparison() -> serde_json::Value {
+        json!({
+            "id": "status",
+            "canonical": { "table": "reqs", "keyColumn": "ID" },
+            "transcription": { "table": "acc", "keyColumn": "Requirement ID" },
+            "columns": { "Status": "Status" },
+            "requireValue": true
+        })
+    }
+
+    /// Every edit that can weaken a Markdown-table rule must be DOC202. The
+    /// policy is deliberately conservative: an edit that might be a
+    /// tightening still flags and goes to the existing Owner approval flow,
+    /// because deciding regex/glob inclusion is out of scope.
+    #[test]
+    fn markdown_table_rule_weakening_variants_are_doc202() {
+        let mut variants: Vec<(
+            &str,
+            serde_json::Value,
+            serde_json::Value,
+            serde_json::Value,
+        )> = Vec::new();
+        // Lane A: markdownTables.
+        variants.push(("markdownTables removed", json!([]), json!([]), json!([])));
+        variants.push((
+            "table removed",
+            json!([]),
+            json!([base_trace()]),
+            json!([base_comparison()]),
+        ));
+        let mut v = base_table();
+        v["id"] = json!("renamed");
+        variants.push((
+            "table id renamed",
+            json!([v]),
+            json!([base_trace()]),
+            json!([base_comparison()]),
+        ));
+        let mut v = base_table();
+        v["documentType"] = json!("acc");
+        variants.push((
+            "table documentType changed",
+            json!([v]),
+            json!([base_trace()]),
+            json!([base_comparison()]),
+        ));
+        let mut v = base_table();
+        v["heading"] = json!("Other heading");
+        variants.push((
+            "table heading changed",
+            json!([v]),
+            json!([base_trace()]),
+            json!([base_comparison()]),
+        ));
+        let mut v = base_table();
+        v.as_object_mut().unwrap().remove("keyColumn");
+        variants.push((
+            "keyColumn removed",
+            json!([v]),
+            json!([base_trace()]),
+            json!([base_comparison()]),
+        ));
+        let mut v = base_table();
+        v["requiredColumns"] = json!(["ID"]);
+        variants.push((
+            "required column removed",
+            json!([v]),
+            json!([base_trace()]),
+            json!([base_comparison()]),
+        ));
+        let mut v = base_table();
+        v["columns"].as_object_mut().unwrap().remove("Status");
+        variants.push((
+            "column constraint removed",
+            json!([v]),
+            json!([base_trace()]),
+            json!([base_comparison()]),
+        ));
+        let mut v = base_table();
+        v["columns"]["Status"]["required"] = json!(false);
+        variants.push((
+            "required relaxed",
+            json!([v]),
+            json!([base_trace()]),
+            json!([base_comparison()]),
+        ));
+        let mut v = base_table();
+        v["columns"]["ID"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pattern");
+        variants.push((
+            "pattern removed",
+            json!([v]),
+            json!([base_trace()]),
+            json!([base_comparison()]),
+        ));
+        let mut v = base_table();
+        v["columns"]["Status"]["enum"] = json!(["IMPLEMENTED", "NOT_IMPLEMENTED", "DONE"]);
+        variants.push((
+            "enum widened",
+            json!([v]),
+            json!([base_trace()]),
+            json!([base_comparison()]),
+        ));
+        // Lane B: idTraceability.
+        variants.push((
+            "idTraceability removed",
+            json!([base_table()]),
+            json!([]),
+            json!([base_comparison()]),
+        ));
+        variants.push((
+            "trace removed",
+            json!([base_table()]),
+            json!([]),
+            json!([base_comparison()]),
+        ));
+        let mut v = base_trace();
+        v["id"] = json!("renamed");
+        variants.push((
+            "trace id renamed",
+            json!([base_table()]),
+            json!([v]),
+            json!([base_comparison()]),
+        ));
+        let mut v = base_trace();
+        v["definitions"]["column"] = json!("Status");
+        variants.push((
+            "definition column changed",
+            json!([base_table()]),
+            json!([v]),
+            json!([base_comparison()]),
+        ));
+        let mut v = base_trace();
+        v["references"] = json!([]);
+        variants.push((
+            "reference removed",
+            json!([base_table()]),
+            json!([v]),
+            json!([base_comparison()]),
+        ));
+        let mut v = base_trace();
+        v["references"][0]["column"] = json!("Status");
+        variants.push((
+            "reference column swapped",
+            json!([base_table()]),
+            json!([v]),
+            json!([base_comparison()]),
+        ));
+        let mut v = base_trace();
+        v["requireComplete"] = json!(false);
+        variants.push((
+            "requireComplete relaxed",
+            json!([base_table()]),
+            json!([v]),
+            json!([base_comparison()]),
+        ));
+        // Lane C: tableComparisons.
+        variants.push((
+            "tableComparisons removed",
+            json!([base_table()]),
+            json!([base_trace()]),
+            json!([]),
+        ));
+        variants.push((
+            "comparison removed",
+            json!([base_table()]),
+            json!([base_trace()]),
+            json!([]),
+        ));
+        let mut v = base_comparison();
+        v["id"] = json!("renamed");
+        variants.push((
+            "comparison id renamed",
+            json!([base_table()]),
+            json!([base_trace()]),
+            json!([v]),
+        ));
+        let mut v = base_comparison();
+        v["canonical"]["table"] = json!("acc");
+        variants.push((
+            "canonical table changed",
+            json!([base_table()]),
+            json!([base_trace()]),
+            json!([v]),
+        ));
+        let mut v = base_comparison();
+        v["transcription"]["table"] = json!("reqs");
+        variants.push((
+            "transcription table changed",
+            json!([base_table()]),
+            json!([base_trace()]),
+            json!([v]),
+        ));
+        let mut v = base_comparison();
+        v["transcription"]
+            .as_object_mut()
+            .unwrap()
+            .remove("keyColumn");
+        variants.push((
+            "comparison keyColumn removed",
+            json!([base_table()]),
+            json!([base_trace()]),
+            json!([v]),
+        ));
+        let mut v = base_comparison();
+        v["columns"] = json!({});
+        variants.push((
+            "column mapping removed",
+            json!([base_table()]),
+            json!([base_trace()]),
+            json!([v]),
+        ));
+        let mut v = base_comparison();
+        v["columns"]["Status"] = json!("ID");
+        variants.push((
+            "column mapping swapped",
+            json!([base_table()]),
+            json!([base_trace()]),
+            json!([v]),
+        ));
+        let mut v = base_comparison();
+        v["requireValue"] = json!(false);
+        variants.push((
+            "requireValue relaxed",
+            json!([base_table()]),
+            json!([base_trace()]),
+            json!([v]),
+        ));
+
+        for (label, tables, traces, comparisons) in variants {
+            let trusted = table_contract(
+                json!([base_table()]),
+                json!([base_trace()]),
+                json!([base_comparison()]),
+            );
+            let candidate = table_contract(tables, traces, comparisons);
+            let mut diags = Vec::new();
+            check_against_trusted(Path::new("."), &trusted, &candidate, &[], &mut diags);
+            assert!(
+                !doc202s(&diags).is_empty(),
+                "{label}: weakening must be DOC202, got {diags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_table_identical_additive_and_initial_contracts_are_silent() {
+        let base = || {
+            table_contract(
+                json!([base_table()]),
+                json!([base_trace()]),
+                json!([base_comparison()]),
+            )
+        };
+        // Identical rules: no diagnostic.
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &base(), &base(), &[], &mut diags);
+        assert!(diags.is_empty(), "identical must be silent, got {diags:?}");
+
+        // Initial introduction: the trusted contract has no such rules.
+        let empty = table_contract(json!([]), json!([]), json!([]));
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &empty, &base(), &[], &mut diags);
+        assert!(
+            diags.is_empty(),
+            "initial introduction only adds checks, must be silent, got {diags:?}"
+        );
+
+        // Adding one more rule tightens, so it stays silent.
+        let mut extra = base_table();
+        extra["id"] = json!("extra");
+        let added = table_contract(
+            json!([base_table(), extra]),
+            json!([base_trace()]),
+            json!([base_comparison()]),
+        );
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &base(), &added, &[], &mut diags);
+        assert!(
+            diags.is_empty(),
+            "adding a rule only tightens, must be silent, got {diags:?}"
         );
     }
 }

@@ -45,6 +45,18 @@ pub struct Contract {
     /// sub-check is independently opt-in with default off.
     #[serde(rename = "freshness", default)]
     pub freshness: Option<FreshnessConfig>,
+    /// Markdown tables selected as structured-data sources (ADR 0010).
+    /// Absent or empty means the feature is off.
+    #[serde(rename = "markdownTables", default)]
+    pub markdown_tables: Vec<MarkdownTable>,
+    /// ID definition/reference traceability across selected tables
+    /// (ADR 0010). Absent or empty means the feature is off.
+    #[serde(rename = "idTraceability", default)]
+    pub id_traceability: Vec<IdTraceability>,
+    /// Canonical-vs-transcription value comparison across selected tables
+    /// (ADR 0010). Absent or empty means the feature is off.
+    #[serde(rename = "tableComparisons", default)]
+    pub table_comparisons: Vec<TableComparison>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,6 +269,96 @@ impl Default for OrphanDocumentsConfig {
 
 fn default_entry_points() -> Vec<String> {
     vec!["README.md".to_string()]
+}
+
+/// A Markdown table selected as a structured-data source (ADR 0010).
+/// Selection is by `documentType` plus the enclosing section `heading`; the
+/// heading must identify exactly one table (ambiguous or missing selections
+/// fail closed at check time).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarkdownTable {
+    pub id: String,
+    #[serde(rename = "documentType")]
+    pub document_type: String,
+    pub heading: String,
+    /// Column whose values must be unique and non-empty across rows.
+    #[serde(rename = "keyColumn", default)]
+    pub key_column: Option<String>,
+    /// Columns that must exist in the header (presence only; use
+    /// `columns.<name>.required` for non-empty cells).
+    #[serde(rename = "requiredColumns", default)]
+    pub required_columns: Vec<String>,
+    /// Per-column value constraints, keyed by header name.
+    #[serde(default)]
+    pub columns: std::collections::BTreeMap<String, ColumnConstraint>,
+}
+
+/// Value constraint for one table column. An empty cell is always reported
+/// when `required` is set; `pattern` is a Rust regex searched (not implicitly
+/// anchored) against the trimmed cell, and `enum` is an exact match against
+/// the trimmed cell.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnConstraint {
+    #[serde(default)]
+    pub pattern: Option<String>,
+    #[serde(rename = "enum", default)]
+    pub allowed_values: Option<Vec<String>>,
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// One side of a table comparison, identified by a `markdownTables` id.
+/// `keyColumn` defaults to that table's own `keyColumn`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonTableRef {
+    pub table: String,
+    #[serde(rename = "keyColumn", default)]
+    pub key_column: Option<String>,
+}
+
+/// Canonical-vs-transcription comparison (ADR 0010). `columns` maps a
+/// canonical column name to the transcription column that must repeat it; only
+/// the mapped columns are compared (never the whole row).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableComparison {
+    pub id: String,
+    pub canonical: ComparisonTableRef,
+    pub transcription: ComparisonTableRef,
+    pub columns: std::collections::BTreeMap<String, String>,
+    /// When true, every canonical key must appear in the transcription, and a
+    /// transcription key absent from the canonical table is reported. When
+    /// false (default), only keys present on both sides are compared, so a
+    /// document that merely references the canonical table is not forced to
+    /// transcribe values.
+    #[serde(rename = "requireValue", default)]
+    pub require_value: bool,
+}
+
+/// One table/column address used by ID traceability.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdColumnRef {
+    pub table: String,
+    pub column: String,
+}
+
+/// ID definition/reference traceability (ADR 0010): values in `definitions`
+/// form the registry; every value in `references` must be registered. With
+/// `requireComplete`, every defined ID must also be referenced at least once.
+/// ID range notation is never expanded: a range-looking cell is treated as a
+/// literal ID, so it fails closed unless it is literally defined.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdTraceability {
+    pub id: String,
+    pub definitions: IdColumnRef,
+    pub references: Vec<IdColumnRef>,
+    #[serde(rename = "requireComplete", default)]
+    pub require_complete: bool,
 }
 
 /// Infer a source format from the file extension. Returns `None` for
@@ -589,6 +691,188 @@ pub fn validate_contract(contract: &Contract) -> Result<(), ContractError> {
                 "valueAssertion '{}' has invalid claim.match '{}' (expected 'every')",
                 a.id, a.claim.match_
             )));
+        }
+    }
+    {
+        let mut seen = std::collections::HashSet::new();
+        for table in &contract.markdown_tables {
+            if table.id.trim().is_empty() {
+                return Err(ContractError::Invalid(
+                    "markdownTables[].id must not be empty".to_string(),
+                ));
+            }
+            if !seen.insert(table.id.as_str()) {
+                return Err(ContractError::Invalid(format!(
+                    "duplicate markdownTable id '{}'",
+                    table.id
+                )));
+            }
+            if contract.document_type(&table.document_type).is_none() {
+                return Err(ContractError::Invalid(format!(
+                    "markdownTable '{}' references unknown documentType '{}'",
+                    table.id, table.document_type
+                )));
+            }
+            if table.heading.trim().is_empty() {
+                return Err(ContractError::Invalid(format!(
+                    "markdownTable '{}' heading must not be empty",
+                    table.id
+                )));
+            }
+            if table
+                .key_column
+                .as_deref()
+                .is_some_and(|c| c.trim().is_empty())
+            {
+                return Err(ContractError::Invalid(format!(
+                    "markdownTable '{}' keyColumn must not be empty",
+                    table.id
+                )));
+            }
+            let mut columns = std::collections::HashSet::new();
+            for name in &table.required_columns {
+                if name.trim().is_empty() {
+                    return Err(ContractError::Invalid(format!(
+                        "markdownTable '{}' requiredColumns contains an empty name",
+                        table.id
+                    )));
+                }
+                if !columns.insert(name.as_str()) {
+                    return Err(ContractError::Invalid(format!(
+                        "markdownTable '{}' repeats required column '{}'",
+                        table.id, name
+                    )));
+                }
+            }
+            for (name, constraint) in &table.columns {
+                if name.trim().is_empty() {
+                    return Err(ContractError::Invalid(format!(
+                        "markdownTable '{}' column constraint has an empty column name",
+                        table.id
+                    )));
+                }
+                if let Some(pattern) = &constraint.pattern {
+                    regex::Regex::new(pattern).map_err(|e| {
+                        ContractError::Invalid(format!(
+                            "markdownTable '{}' column '{}' has invalid pattern '{}': {e}",
+                            table.id, name, pattern
+                        ))
+                    })?;
+                }
+                if let Some(values) = &constraint.allowed_values {
+                    if values.is_empty() {
+                        return Err(ContractError::Invalid(format!(
+                            "markdownTable '{}' column '{}' enum must not be empty",
+                            table.id, name
+                        )));
+                    }
+                    let mut unique = std::collections::HashSet::new();
+                    for v in values {
+                        if !unique.insert(v.as_str()) {
+                            return Err(ContractError::Invalid(format!(
+                                "markdownTable '{}' column '{}' enum repeats '{}'",
+                                table.id, name, v
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    {
+        let mut seen = std::collections::HashSet::new();
+        for cmp in &contract.table_comparisons {
+            if cmp.id.trim().is_empty() {
+                return Err(ContractError::Invalid(
+                    "tableComparisons[].id must not be empty".to_string(),
+                ));
+            }
+            if !seen.insert(cmp.id.as_str()) {
+                return Err(ContractError::Invalid(format!(
+                    "duplicate tableComparison id '{}'",
+                    cmp.id
+                )));
+            }
+            for (side_name, side) in [
+                ("canonical", &cmp.canonical),
+                ("transcription", &cmp.transcription),
+            ] {
+                let Some(table) = contract.markdown_tables.iter().find(|t| t.id == side.table)
+                else {
+                    return Err(ContractError::Invalid(format!(
+                        "tableComparison '{}' {side_name} references unknown markdownTable '{}'",
+                        cmp.id, side.table
+                    )));
+                };
+                if side.key_column.is_none() && table.key_column.is_none() {
+                    return Err(ContractError::Invalid(format!(
+                        "tableComparison '{}' {side_name} has no keyColumn and markdownTable '{}' declares none",
+                        cmp.id, side.table
+                    )));
+                }
+                if side
+                    .key_column
+                    .as_deref()
+                    .is_some_and(|c| c.trim().is_empty())
+                {
+                    return Err(ContractError::Invalid(format!(
+                        "tableComparison '{}' {side_name} keyColumn must not be empty",
+                        cmp.id
+                    )));
+                }
+            }
+            if cmp.columns.is_empty() {
+                return Err(ContractError::Invalid(format!(
+                    "tableComparison '{}' columns must not be empty",
+                    cmp.id
+                )));
+            }
+            for (from, to) in &cmp.columns {
+                if from.trim().is_empty() || to.trim().is_empty() {
+                    return Err(ContractError::Invalid(format!(
+                        "tableComparison '{}' columns contains an empty column name",
+                        cmp.id
+                    )));
+                }
+            }
+        }
+    }
+    {
+        let mut seen = std::collections::HashSet::new();
+        for trace in &contract.id_traceability {
+            if trace.id.trim().is_empty() {
+                return Err(ContractError::Invalid(
+                    "idTraceability[].id must not be empty".to_string(),
+                ));
+            }
+            if !seen.insert(trace.id.as_str()) {
+                return Err(ContractError::Invalid(format!(
+                    "duplicate idTraceability id '{}'",
+                    trace.id
+                )));
+            }
+            if trace.references.is_empty() {
+                return Err(ContractError::Invalid(format!(
+                    "idTraceability '{}' references must not be empty",
+                    trace.id
+                )));
+            }
+            for (role, col) in std::iter::once(("definitions", &trace.definitions))
+                .chain(trace.references.iter().map(|r| ("references", r)))
+            {
+                if col.column.trim().is_empty() {
+                    return Err(ContractError::Invalid(format!(
+                        "idTraceability '{}' {role} column must not be empty",
+                        trace.id
+                    )));
+                }
+                if !contract.markdown_tables.iter().any(|t| t.id == col.table) {
+                    return Err(ContractError::Invalid(format!(
+                        "idTraceability '{}' {role} references unknown markdownTable '{}'",
+                        trace.id, col.table
+                    )));
+                }
+            }
         }
     }
     if let Some(fresh) = &contract.freshness {

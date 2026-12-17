@@ -1,0 +1,1408 @@
+//! Contract-driven Markdown table checks (ADR 0010).
+//!
+//! Three opt-in passes share one extraction foundation
+//! (`markdown::ParsedMarkdown::tables`):
+//!
+//! - `check_markdown_tables` (DOC304): the selected table must exist
+//!   unambiguously, its header must be well formed, required columns must be
+//!   present, required cells non-empty, key values unique, and configured
+//!   pattern/enum constraints must hold.
+//! - `check_id_traceability` (DOC305): values in a definition column form the
+//!   registry; every reference-column value must be registered, and with
+//!   `requireComplete` every registered ID must be referenced.
+//! - `check_table_comparisons` (DOC302): explicitly mapped columns of a
+//!   transcription table must repeat the canonical table's values per key.
+//!
+//! Nothing here interprets natural language or decides whether a documented
+//! status is *true*; the checks only compare declared structure and values.
+//! An absent or empty contract section disables its pass entirely, so
+//! existing contracts behave exactly as before.
+
+use documentation_contract::{Contract, MarkdownTable, TableComparison};
+use regex::Regex;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::markdown::{normalize_heading, Table};
+use crate::{AnalyzedDocument, Diagnostic, Severity};
+
+/// A table that `select` resolved unambiguously, with its owning document.
+struct Selected<'a> {
+    doc: &'a AnalyzedDocument,
+    table: &'a Table,
+}
+
+/// Resolve the unique table selected by `cfg`.
+///
+/// Selection is `documentType` plus enclosing section heading (whitespace
+/// normalized, case-insensitive). Zero matches and multiple matches are both
+/// errors: a configured target that cannot be identified is never a silent
+/// pass. Callers that depend on another pass report nothing on `Err` because
+/// `check_markdown_tables` already emitted DOC304 for every configured table.
+fn select<'a>(
+    cfg: &MarkdownTable,
+    documents: &'a [AnalyzedDocument],
+) -> Result<Selected<'a>, String> {
+    let want = normalize_heading(&cfg.heading);
+    let mut found: Vec<Selected<'a>> = Vec::new();
+    for doc in documents {
+        if doc.document_type.as_deref() != Some(cfg.document_type.as_str()) {
+            continue;
+        }
+        for table in &doc.parsed.tables {
+            if table.heading.as_deref().map(normalize_heading).as_deref() == Some(want.as_str()) {
+                found.push(Selected { doc, table });
+            }
+        }
+    }
+    match found.len() {
+        0 => Err(format!(
+            "target table not found (documentType '{}', heading '{}')",
+            cfg.document_type, cfg.heading
+        )),
+        1 => Ok(found.pop().expect("one match")),
+        n => Err(format!(
+            "target table is ambiguous: {n} tables match documentType '{}', heading '{}'",
+            cfg.document_type, cfg.heading
+        )),
+    }
+}
+
+/// Path used for diagnostics that are not tied to a located document: the
+/// first document of the configured type, or `.` when the type is absent.
+fn anchor_path(cfg: &MarkdownTable, documents: &[AnalyzedDocument]) -> String {
+    documents
+        .iter()
+        .find(|d| d.document_type.as_deref() == Some(cfg.document_type.as_str()))
+        .map(|d| d.rel.clone())
+        .unwrap_or_else(|| ".".to_string())
+}
+
+/// Exact header lookup after trimming. Markdown extraction already trims
+/// cells; contract names are trimmed here so surrounding spaces never change
+/// the match.
+fn column_index(header: &[String], name: &str) -> Option<usize> {
+    let name = name.trim();
+    header.iter().position(|h| h.trim() == name)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push(
+    diagnostics: &mut Vec<Diagnostic>,
+    id: &str,
+    document_type: Option<&str>,
+    path: &str,
+    line: Option<u32>,
+    contract_ref: &str,
+    message: String,
+    expected: Option<String>,
+    actual: Option<String>,
+) {
+    diagnostics.push(Diagnostic {
+        id: id.to_string(),
+        severity: Severity::Error,
+        message,
+        document_type: document_type.map(str::to_string),
+        path: path.to_string(),
+        line,
+        column: None,
+        contract_ref: Some(contract_ref.to_string()),
+        expected,
+        actual,
+        remediation: Some(
+            "Fix the document table or the contract; never relax the check to pass.".to_string(),
+        ),
+    });
+}
+
+/// Lane A: validate every `markdownTables` entry (DOC304).
+pub fn check_markdown_tables(
+    contract: &Contract,
+    documents: &[AnalyzedDocument],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for cfg in &contract.markdown_tables {
+        let contract_ref = format!("markdownTables[{}]", cfg.id);
+        let selected = match select(cfg, documents) {
+            Ok(selected) => selected,
+            Err(reason) => {
+                push(
+                    diagnostics,
+                    "DOC304",
+                    Some(&cfg.document_type),
+                    &anchor_path(cfg, documents),
+                    None,
+                    &contract_ref,
+                    format!("markdown table ({}): {reason}", cfg.id),
+                    Some(format!("exactly one table under heading '{}'", cfg.heading)),
+                    Some(reason),
+                );
+                continue;
+            }
+        };
+        check_one_table(cfg, &selected, &contract_ref, diagnostics);
+    }
+}
+
+fn check_one_table(
+    cfg: &MarkdownTable,
+    selected: &Selected<'_>,
+    contract_ref: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let doc = selected.doc;
+    let table = selected.table;
+    let dt = doc.document_type.as_deref();
+    let header = &table.header;
+    let location = |line: u32| format!("{}:{line}", doc.rel);
+
+    // Duplicate header columns make every column-index lookup ambiguous.
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for name in header {
+        *counts.entry(name.trim()).or_default() += 1;
+    }
+    for (name, count) in &counts {
+        if *count > 1 {
+            push(
+                diagnostics,
+                "DOC304",
+                dt,
+                &doc.rel,
+                Some(table.line),
+                contract_ref,
+                format!(
+                    "markdown table ({}) at {}: duplicate column '{name}' (x{count})",
+                    cfg.id,
+                    location(table.line)
+                ),
+                Some("each column exactly once".to_string()),
+                Some(format!("'{name}' x{count}")),
+            );
+        }
+    }
+
+    // Required columns must exist in the header.
+    for name in &cfg.required_columns {
+        if column_index(header, name).is_none() {
+            push(
+                diagnostics,
+                "DOC304",
+                dt,
+                &doc.rel,
+                Some(table.line),
+                contract_ref,
+                format!(
+                    "markdown table ({}) at {}: missing required column '{}'",
+                    cfg.id,
+                    location(table.line),
+                    name.trim()
+                ),
+                Some(name.trim().to_string()),
+                Some("absent".to_string()),
+            );
+        }
+    }
+
+    // The key column and every constrained column must be real columns.
+    if let Some(key) = &cfg.key_column {
+        if column_index(header, key).is_none() {
+            push(
+                diagnostics,
+                "DOC304",
+                dt,
+                &doc.rel,
+                Some(table.line),
+                contract_ref,
+                format!(
+                    "markdown table ({}) at {}: key column '{}' is absent",
+                    cfg.id,
+                    location(table.line),
+                    key.trim()
+                ),
+                Some(key.trim().to_string()),
+                Some("absent".to_string()),
+            );
+        }
+    }
+    for name in cfg.columns.keys() {
+        if column_index(header, name).is_none() {
+            push(
+                diagnostics,
+                "DOC304",
+                dt,
+                &doc.rel,
+                Some(table.line),
+                contract_ref,
+                format!(
+                    "markdown table ({}) at {}: constrained column '{}' is absent",
+                    cfg.id,
+                    location(table.line),
+                    name.trim()
+                ),
+                Some(name.trim().to_string()),
+                Some("absent".to_string()),
+            );
+        }
+    }
+
+    let key_idx = cfg
+        .key_column
+        .as_deref()
+        .and_then(|k| column_index(header, k));
+    let mut seen_keys: BTreeMap<String, u32> = BTreeMap::new();
+
+    for row in &table.rows {
+        // Rows longer than the header cannot be addressed column-wise and
+        // mean the table is malformed. (pulldown-cmark already pads short
+        // rows and truncates long ones per GFM, so this is a guard for
+        // extractor changes, not the usual ragged-row case.)
+        if row.cells.len() > header.len() {
+            push(
+                diagnostics,
+                "DOC304",
+                dt,
+                &doc.rel,
+                Some(row.line),
+                contract_ref,
+                format!(
+                    "markdown table ({}) at {}: row has {} cells, header has {}",
+                    cfg.id,
+                    location(row.line),
+                    row.cells.len(),
+                    header.len()
+                ),
+                Some(format!("{} cells", header.len())),
+                Some(format!("{} cells", row.cells.len())),
+            );
+            continue;
+        }
+
+        // Key uniqueness. An empty key is always an error: it is neither
+        // unique-checkable nor comparable, so it must never be skipped just
+        // because the key column has no separate constraint entry.
+        let mut empty_key = false;
+        if let Some(idx) = key_idx {
+            let key = row.cells.get(idx).map(|c| c.trim()).unwrap_or("");
+            if key.is_empty() {
+                empty_key = true;
+                push(
+                    diagnostics,
+                    "DOC304",
+                    dt,
+                    &doc.rel,
+                    Some(row.line),
+                    contract_ref,
+                    format!(
+                        "markdown table ({}) at {}: empty key cell in column '{}'",
+                        cfg.id,
+                        location(row.line),
+                        cfg.key_column.as_deref().unwrap_or("")
+                    ),
+                    Some("non-empty key".to_string()),
+                    Some("empty".to_string()),
+                );
+            } else {
+                if let Some(first) = seen_keys.get(key) {
+                    push(
+                        diagnostics,
+                        "DOC304",
+                        dt,
+                        &doc.rel,
+                        Some(row.line),
+                        contract_ref,
+                        format!(
+                            "markdown table ({}) at {}: duplicate key '{key}' in column '{}' (first at line {first})",
+                            cfg.id,
+                            location(row.line),
+                            cfg.key_column.as_deref().unwrap_or("")
+                        ),
+                        Some("unique key".to_string()),
+                        Some(key.to_string()),
+                    );
+                } else {
+                    seen_keys.insert(key.to_string(), row.line);
+                }
+            }
+        }
+
+        // Cell constraints: empty first (one diagnostic per cell), then
+        // pattern and enum only for non-empty values.
+        for (name, constraint) in &cfg.columns {
+            let Some(idx) = column_index(header, name) else {
+                continue;
+            };
+            let value = row.cells.get(idx).map(|c| c.trim()).unwrap_or("");
+            let is_key = key_idx == Some(idx);
+            let is_required_col = cfg.required_columns.iter().any(|c| c.trim() == name.trim());
+            let required = constraint.required || is_key || is_required_col;
+            if value.is_empty() {
+                if required && !(is_key && empty_key) {
+                    push(
+                        diagnostics,
+                        "DOC304",
+                        dt,
+                        &doc.rel,
+                        Some(row.line),
+                        contract_ref,
+                        format!(
+                            "markdown table ({}) at {}: empty required cell in column '{}'",
+                            cfg.id,
+                            location(row.line),
+                            name.trim()
+                        ),
+                        Some("non-empty value".to_string()),
+                        Some("empty".to_string()),
+                    );
+                }
+                continue;
+            }
+            if let Some(pattern) = &constraint.pattern {
+                match Regex::new(pattern) {
+                    Ok(re) if !re.is_match(value) => push(
+                        diagnostics,
+                        "DOC304",
+                        dt,
+                        &doc.rel,
+                        Some(row.line),
+                        contract_ref,
+                        format!(
+                            "markdown table ({}) at {}: cell '{value}' in column '{}' does not match pattern '{pattern}'",
+                            cfg.id,
+                            location(row.line),
+                            name.trim()
+                        ),
+                        Some(pattern.clone()),
+                        Some(value.to_string()),
+                    ),
+                    Ok(_) => {}
+                    Err(e) => push(
+                        diagnostics,
+                        "DOC304",
+                        dt,
+                        &doc.rel,
+                        Some(row.line),
+                        contract_ref,
+                        format!(
+                            "markdown table ({}) column '{}': invalid pattern ({e})",
+                            cfg.id,
+                            name.trim()
+                        ),
+                        Some("valid regex".to_string()),
+                        Some(pattern.clone()),
+                    ),
+                }
+            }
+            if let Some(values) = &constraint.allowed_values {
+                if !values.iter().any(|v| v == value) {
+                    push(
+                        diagnostics,
+                        "DOC304",
+                        dt,
+                        &doc.rel,
+                        Some(row.line),
+                        contract_ref,
+                        format!(
+                            "markdown table ({}) at {}: cell '{value}' in column '{}' is not one of [{}]",
+                            cfg.id,
+                            location(row.line),
+                            name.trim(),
+                            values.join(", ")
+                        ),
+                        Some(values.join(", ")),
+                        Some(value.to_string()),
+                    );
+                }
+            }
+        }
+
+        // A required column with no per-column constraint still enforces a
+        // non-empty cell (presence and content are separate requirements,
+        // but an empty required column is never useful).
+        for name in &cfg.required_columns {
+            if cfg.columns.keys().any(|c| c.trim() == name.trim()) {
+                continue;
+            }
+            let Some(idx) = column_index(header, name) else {
+                continue;
+            };
+            let value = row.cells.get(idx).map(|c| c.trim()).unwrap_or("");
+            if value.is_empty() && !(key_idx == Some(idx) && empty_key) {
+                push(
+                    diagnostics,
+                    "DOC304",
+                    dt,
+                    &doc.rel,
+                    Some(row.line),
+                    contract_ref,
+                    format!(
+                        "markdown table ({}) at {}: empty required cell in column '{}'",
+                        cfg.id,
+                        location(row.line),
+                        name.trim()
+                    ),
+                    Some("non-empty value".to_string()),
+                    Some("empty".to_string()),
+                );
+            }
+        }
+    }
+}
+
+/// Resolve a table id to its selected table, silently skipping configuration
+/// that Lane A already reported as missing/ambiguous.
+fn select_by_id<'a>(
+    contract: &Contract,
+    id: &str,
+    documents: &'a [AnalyzedDocument],
+) -> Option<Selected<'a>> {
+    let cfg = contract.markdown_tables.iter().find(|t| t.id == id)?;
+    select(cfg, documents).ok()
+}
+
+/// Lane B: ID definition/reference traceability (DOC305).
+pub fn check_id_traceability(
+    contract: &Contract,
+    documents: &[AnalyzedDocument],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for trace in &contract.id_traceability {
+        let contract_ref = format!("idTraceability[{}]", trace.id);
+        let Some(def) = select_by_id(contract, &trace.definitions.table, documents) else {
+            continue;
+        };
+        let Some(def_idx) = column_index(&def.table.header, &trace.definitions.column) else {
+            push(
+                diagnostics,
+                "DOC305",
+                def.doc.document_type.as_deref(),
+                &def.doc.rel,
+                Some(def.table.line),
+                &contract_ref,
+                format!(
+                    "id traceability ({}): definition column '{}' is absent from table '{}'",
+                    trace.id,
+                    trace.definitions.column.trim(),
+                    trace.definitions.table
+                ),
+                Some(trace.definitions.column.trim().to_string()),
+                Some("absent".to_string()),
+            );
+            continue;
+        };
+
+        let mut defined: BTreeMap<String, u32> = BTreeMap::new();
+        for row in &def.table.rows {
+            let value = row.cells.get(def_idx).map(|c| c.trim()).unwrap_or("");
+            if value.is_empty() {
+                push(
+                    diagnostics,
+                    "DOC305",
+                    def.doc.document_type.as_deref(),
+                    &def.doc.rel,
+                    Some(row.line),
+                    &contract_ref,
+                    format!(
+                        "id traceability ({}): empty definition in column '{}'",
+                        trace.id,
+                        trace.definitions.column.trim()
+                    ),
+                    Some("defined ID".to_string()),
+                    Some("empty".to_string()),
+                );
+                continue;
+            }
+            if let Some(first) = defined.get(value) {
+                push(
+                    diagnostics,
+                    "DOC305",
+                    def.doc.document_type.as_deref(),
+                    &def.doc.rel,
+                    Some(row.line),
+                    &contract_ref,
+                    format!(
+                        "id traceability ({}): duplicate definition '{value}' (first at line {first})",
+                        trace.id
+                    ),
+                    Some("unique definition".to_string()),
+                    Some(value.to_string()),
+                );
+            } else {
+                defined.insert(value.to_string(), row.line);
+            }
+        }
+
+        let mut referenced: BTreeSet<String> = BTreeSet::new();
+        for reference in &trace.references {
+            let Some(sel) = select_by_id(contract, &reference.table, documents) else {
+                continue;
+            };
+            let Some(idx) = column_index(&sel.table.header, &reference.column) else {
+                push(
+                    diagnostics,
+                    "DOC305",
+                    sel.doc.document_type.as_deref(),
+                    &sel.doc.rel,
+                    Some(sel.table.line),
+                    &contract_ref,
+                    format!(
+                        "id traceability ({}): reference column '{}' is absent from table '{}'",
+                        trace.id,
+                        reference.column.trim(),
+                        reference.table
+                    ),
+                    Some(reference.column.trim().to_string()),
+                    Some("absent".to_string()),
+                );
+                continue;
+            };
+            for row in &sel.table.rows {
+                let value = row.cells.get(idx).map(|c| c.trim()).unwrap_or("");
+                if value.is_empty() {
+                    continue;
+                }
+                referenced.insert(value.to_string());
+                if !defined.contains_key(value) {
+                    push(
+                        diagnostics,
+                        "DOC305",
+                        sel.doc.document_type.as_deref(),
+                        &sel.doc.rel,
+                        Some(row.line),
+                        &contract_ref,
+                        format!(
+                            "id traceability ({}): undefined reference '{value}' (not defined in '{}' column '{}')",
+                            trace.id,
+                            trace.definitions.table,
+                            trace.definitions.column.trim()
+                        ),
+                        Some("defined ID".to_string()),
+                        Some(value.to_string()),
+                    );
+                }
+            }
+        }
+
+        if trace.require_complete {
+            for (value, line) in &defined {
+                if !referenced.contains(value) {
+                    push(
+                        diagnostics,
+                        "DOC305",
+                        def.doc.document_type.as_deref(),
+                        &def.doc.rel,
+                        Some(*line),
+                        &contract_ref,
+                        format!(
+                            "id traceability ({}): defined ID '{value}' has no reference",
+                            trace.id
+                        ),
+                        Some("at least one reference".to_string()),
+                        Some("none".to_string()),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Lane C: canonical vs transcription value comparison (DOC302).
+pub fn check_table_comparisons(
+    contract: &Contract,
+    documents: &[AnalyzedDocument],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for cmp in &contract.table_comparisons {
+        check_one_comparison(contract, cmp, documents, diagnostics);
+    }
+}
+
+fn side_key_column<'a>(
+    contract: &'a Contract,
+    side: &'a documentation_contract::ComparisonTableRef,
+) -> Option<&'a str> {
+    side.key_column.as_deref().or_else(|| {
+        contract
+            .markdown_tables
+            .iter()
+            .find(|t| t.id == side.table)
+            .and_then(|t| t.key_column.as_deref())
+    })
+}
+
+fn check_one_comparison(
+    contract: &Contract,
+    cmp: &TableComparison,
+    documents: &[AnalyzedDocument],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let contract_ref = format!("tableComparisons[{}]", cmp.id);
+    let Some(canon) = select_by_id(contract, &cmp.canonical.table, documents) else {
+        return;
+    };
+    let Some(trans) = select_by_id(contract, &cmp.transcription.table, documents) else {
+        return;
+    };
+    let Some(canon_key) = side_key_column(contract, &cmp.canonical)
+        .and_then(|k| column_index(&canon.table.header, k).map(|i| (k, i)))
+    else {
+        push(
+            diagnostics,
+            "DOC304",
+            canon.doc.document_type.as_deref(),
+            &canon.doc.rel,
+            Some(canon.table.line),
+            &contract_ref,
+            format!(
+                "table comparison ({}): canonical key column is absent from table '{}'",
+                cmp.id, cmp.canonical.table
+            ),
+            Some("existing key column".to_string()),
+            Some("absent".to_string()),
+        );
+        return;
+    };
+    let Some(trans_key) = side_key_column(contract, &cmp.transcription)
+        .and_then(|k| column_index(&trans.table.header, k).map(|i| (k, i)))
+    else {
+        push(
+            diagnostics,
+            "DOC304",
+            trans.doc.document_type.as_deref(),
+            &trans.doc.rel,
+            Some(trans.table.line),
+            &contract_ref,
+            format!(
+                "table comparison ({}): transcription key column is absent from table '{}'",
+                cmp.id, cmp.transcription.table
+            ),
+            Some("existing key column".to_string()),
+            Some("absent".to_string()),
+        );
+        return;
+    };
+
+    // Column mapping: canonical column -> transcription column. A mapping
+    // that names a column absent from its table is a contract/table error.
+    let mut mapping: Vec<(String, usize, String, usize)> = Vec::new();
+    for (from, to) in &cmp.columns {
+        let Some(from_idx) = column_index(&canon.table.header, from) else {
+            push(
+                diagnostics,
+                "DOC304",
+                canon.doc.document_type.as_deref(),
+                &canon.doc.rel,
+                Some(canon.table.line),
+                &contract_ref,
+                format!(
+                    "table comparison ({}): canonical column '{}' is absent from table '{}'",
+                    cmp.id,
+                    from.trim(),
+                    cmp.canonical.table
+                ),
+                Some(from.trim().to_string()),
+                Some("absent".to_string()),
+            );
+            continue;
+        };
+        let Some(to_idx) = column_index(&trans.table.header, to) else {
+            push(
+                diagnostics,
+                "DOC304",
+                trans.doc.document_type.as_deref(),
+                &trans.doc.rel,
+                Some(trans.table.line),
+                &contract_ref,
+                format!(
+                    "table comparison ({}): transcription column '{}' is absent from table '{}'",
+                    cmp.id,
+                    to.trim(),
+                    cmp.transcription.table
+                ),
+                Some(to.trim().to_string()),
+                Some("absent".to_string()),
+            );
+            continue;
+        };
+        mapping.push((
+            from.trim().to_string(),
+            from_idx,
+            to.trim().to_string(),
+            to_idx,
+        ));
+    }
+
+    let canon_rows = keyed_rows(
+        &canon,
+        canon_key.1,
+        cmp,
+        "canonical",
+        &contract_ref,
+        diagnostics,
+    );
+    let trans_rows = keyed_rows(
+        &trans,
+        trans_key.1,
+        cmp,
+        "transcription",
+        &contract_ref,
+        diagnostics,
+    );
+
+    for (key, (line, cells)) in &canon_rows {
+        match trans_rows.get(key) {
+            Some((tline, tcells)) => {
+                for (from, from_idx, to, to_idx) in &mapping {
+                    let cv = cells.get(*from_idx).map(|c| c.trim()).unwrap_or("");
+                    let tv = tcells.get(*to_idx).map(|c| c.trim()).unwrap_or("");
+                    if cv.is_empty() && tv.is_empty() {
+                        if cmp.require_value {
+                            push_missing(
+                                diagnostics,
+                                cmp,
+                                &contract_ref,
+                                &trans,
+                                *tline,
+                                key,
+                                from,
+                                "both sides are empty",
+                            );
+                        }
+                        continue;
+                    }
+                    if cv.is_empty() || tv.is_empty() {
+                        let detail = if cv.is_empty() {
+                            format!("canonical column '{from}' is empty")
+                        } else {
+                            format!("transcription column '{to}' is empty")
+                        };
+                        push_missing(
+                            diagnostics,
+                            cmp,
+                            &contract_ref,
+                            &trans,
+                            *tline,
+                            key,
+                            from,
+                            &detail,
+                        );
+                        continue;
+                    }
+                    if cv != tv {
+                        push(
+                            diagnostics,
+                            "DOC302",
+                            trans.doc.document_type.as_deref(),
+                            &trans.doc.rel,
+                            Some(*tline),
+                            &contract_ref,
+                            format!(
+                                "value mismatch ({}) for key '{key}' column '{from}': canonical '{cv}' at {}:{line}, transcription '{tv}'",
+                                cmp.id, canon.doc.rel
+                            ),
+                            Some(format!(
+                                "{cv} (canonical {}:{line} column {from})",
+                                canon.doc.rel
+                            )),
+                            Some(tv.to_string()),
+                        );
+                    }
+                }
+            }
+            None => {
+                if cmp.require_value {
+                    push_missing(
+                        diagnostics,
+                        cmp,
+                        &contract_ref,
+                        &trans,
+                        trans.table.line,
+                        key,
+                        "row",
+                        "key has no transcription row",
+                    );
+                }
+            }
+        }
+    }
+    if cmp.require_value {
+        for (key, (line, _)) in &trans_rows {
+            if !canon_rows.contains_key(key) {
+                push(
+                    diagnostics,
+                    "DOC302",
+                    trans.doc.document_type.as_deref(),
+                    &trans.doc.rel,
+                    Some(*line),
+                    &contract_ref,
+                    format!(
+                        "value mismatch ({}): transcription key '{key}' is not defined in canonical table '{}'",
+                        cmp.id, cmp.canonical.table
+                    ),
+                    Some("key defined in canonical table".to_string()),
+                    Some(key.clone()),
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_missing(
+    diagnostics: &mut Vec<Diagnostic>,
+    cmp: &TableComparison,
+    contract_ref: &str,
+    trans: &Selected<'_>,
+    line: u32,
+    key: &str,
+    column: &str,
+    detail: &str,
+) {
+    push(
+        diagnostics,
+        "DOC302",
+        trans.doc.document_type.as_deref(),
+        &trans.doc.rel,
+        Some(line),
+        contract_ref,
+        format!(
+            "value mismatch ({}): missing value for key '{key}' column '{column}': {detail}",
+            cmp.id
+        ),
+        Some("value present on both sides".to_string()),
+        Some("missing".to_string()),
+    );
+}
+
+/// Index rows by key column. Duplicate keys are reported and the first row
+/// wins (never a silent overwrite).
+fn keyed_rows<'a>(
+    selected: &Selected<'a>,
+    key_idx: usize,
+    cmp: &TableComparison,
+    side: &str,
+    contract_ref: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> BTreeMap<String, (u32, Vec<String>)> {
+    let mut map: BTreeMap<String, (u32, Vec<String>)> = BTreeMap::new();
+    for row in &selected.table.rows {
+        let key = row.cells.get(key_idx).map(|c| c.trim()).unwrap_or("");
+        if key.is_empty() {
+            push(
+                diagnostics,
+                "DOC302",
+                selected.doc.document_type.as_deref(),
+                &selected.doc.rel,
+                Some(row.line),
+                contract_ref,
+                format!("value mismatch ({}): empty {side} key cell", cmp.id),
+                Some("non-empty key".to_string()),
+                Some("empty".to_string()),
+            );
+            continue;
+        }
+        if let Some((first, _)) = map.get(key) {
+            push(
+                diagnostics,
+                "DOC302",
+                selected.doc.document_type.as_deref(),
+                &selected.doc.rel,
+                Some(row.line),
+                contract_ref,
+                format!(
+                    "value mismatch ({}): duplicate {side} key '{key}' (first at line {first})",
+                    cmp.id
+                ),
+                Some("unique key per side".to_string()),
+                Some(key.to_string()),
+            );
+            continue;
+        }
+        map.insert(key.to_string(), (row.line, row.cells.clone()));
+    }
+    map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markdown::parse_markdown;
+    use std::path::PathBuf;
+
+    fn contract(json: serde_json::Value) -> Contract {
+        serde_json::from_value(json).expect("test contract must deserialize")
+    }
+
+    fn base(extra: serde_json::Value) -> Contract {
+        let mut base = serde_json::json!({
+            "schemaVersion": 1,
+            "documentTypes": [
+                { "name": "req", "paths": ["docs/req.md"] },
+                { "name": "acceptance", "paths": ["docs/acceptance.md"] }
+            ],
+        });
+        for (k, v) in extra.as_object().expect("object") {
+            base[k] = v.clone();
+        }
+        contract(base)
+    }
+
+    fn doc(rel: &str, ty: &str, body: &str) -> AnalyzedDocument {
+        AnalyzedDocument {
+            path: PathBuf::from(rel),
+            rel: rel.to_string(),
+            document_type: Some(ty.to_string()),
+            parsed: parse_markdown(body),
+        }
+    }
+
+    const REQS_MD: &str = "# Requirements\n\n## Requirement List\n\n| ID | Requirement | Status |\n|---|---|---|\n| FR-001 | Start | IMPLEMENTED |\n| FR-002 | Register | PARTIALLY_IMPLEMENTED |\n";
+    const ACC_MD: &str = "# Acceptance\n\n## Acceptance Table\n\n| Requirement ID | Status |\n|---|---|\n| FR-001 | IMPLEMENTED |\n";
+
+    fn table_config() -> serde_json::Value {
+        serde_json::json!({
+            "markdownTables": [
+                {
+                    "id": "reqs",
+                    "documentType": "req",
+                    "heading": "Requirement List",
+                    "keyColumn": "ID",
+                    "requiredColumns": ["ID", "Requirement", "Status"],
+                    "columns": {
+                        "ID": { "pattern": "^FR-[0-9]{3}$" },
+                        "Status": { "enum": ["IMPLEMENTED", "PARTIALLY_IMPLEMENTED", "NOT_IMPLEMENTED"] }
+                    }
+                },
+                {
+                    "id": "acc",
+                    "documentType": "acceptance",
+                    "heading": "Acceptance Table",
+                    "keyColumn": "Requirement ID",
+                    "columns": {
+                        "Requirement ID": { "pattern": "^FR-[0-9]{3}$" },
+                        "Status": { "enum": ["IMPLEMENTED", "PARTIALLY_IMPLEMENTED", "NOT_IMPLEMENTED"] }
+                    }
+                }
+            ]
+        })
+    }
+
+    fn configured(extra: serde_json::Value) -> Contract {
+        let mut all = table_config();
+        for (k, v) in extra.as_object().expect("object") {
+            all[k] = v.clone();
+        }
+        base(all)
+    }
+
+    fn run_a(contract: &Contract, documents: &[AnalyzedDocument]) -> Vec<Diagnostic> {
+        let mut diags = Vec::new();
+        check_markdown_tables(contract, documents, &mut diags);
+        diags
+    }
+
+    fn run_b(contract: &Contract, documents: &[AnalyzedDocument]) -> Vec<Diagnostic> {
+        let mut diags = Vec::new();
+        check_id_traceability(contract, documents, &mut diags);
+        diags
+    }
+
+    fn run_c(contract: &Contract, documents: &[AnalyzedDocument]) -> Vec<Diagnostic> {
+        let mut diags = Vec::new();
+        check_table_comparisons(contract, documents, &mut diags);
+        diags
+    }
+
+    fn ids(diags: &[Diagnostic]) -> Vec<&str> {
+        diags.iter().map(|d| d.id.as_str()).collect()
+    }
+
+    // ---- Lane A ----
+
+    #[test]
+    fn valid_tables_pass() {
+        let c = configured(serde_json::json!({}));
+        let docs = [
+            doc("docs/req.md", "req", REQS_MD),
+            doc("docs/acceptance.md", "acceptance", ACC_MD),
+        ];
+        assert!(run_a(&c, &docs).is_empty(), "{:#?}", run_a(&c, &docs));
+    }
+
+    #[test]
+    fn missing_table_is_doc304() {
+        let c = configured(serde_json::json!({}));
+        let docs = [doc("docs/req.md", "req", "# Requirements\n\nno table\n")];
+        let diags = run_a(&c, &docs);
+        assert_eq!(ids(&diags), vec!["DOC304", "DOC304"]);
+        assert!(diags[0].message.contains("target table not found"));
+        assert_eq!(diags[0].line, None);
+    }
+
+    #[test]
+    fn ambiguous_table_is_doc304() {
+        let c = configured(serde_json::json!({}));
+        let body = "# Requirements\n\n## Requirement List\n\n| ID | Requirement | Status |\n|---|---|---|\n| FR-001 | a | IMPLEMENTED |\n\n| ID | Requirement | Status |\n|---|---|---|\n| FR-002 | b | IMPLEMENTED |\n";
+        let docs = [doc("docs/req.md", "req", body)];
+        let diags = run_a(&c, &docs);
+        assert!(
+            diags.iter().any(|d| d.message.contains("ambiguous")),
+            "{diags:#?}"
+        );
+    }
+
+    #[test]
+    fn missing_required_column_is_doc304() {
+        let c = configured(serde_json::json!({}));
+        let body = "# Requirements\n\n## Requirement List\n\n| ID | Status |\n|---|---|\n| FR-001 | IMPLEMENTED |\n";
+        let docs = [doc("docs/req.md", "req", body)];
+        let diags = run_a(&c, &docs);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("missing required column 'Requirement'")),
+            "{diags:#?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_column_is_doc304() {
+        let c = configured(serde_json::json!({}));
+        let body = "# Requirements\n\n## Requirement List\n\n| ID | Requirement | Status | Status |\n|---|---|---|---|\n| FR-001 | a | IMPLEMENTED | IMPLEMENTED |\n";
+        let docs = [doc("docs/req.md", "req", body)];
+        let diags = run_a(&c, &docs);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("duplicate column 'Status'")),
+            "{diags:#?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_key_is_doc304() {
+        let c = configured(serde_json::json!({}));
+        let body = "# Requirements\n\n## Requirement List\n\n| ID | Requirement | Status |\n|---|---|---|\n| FR-001 | a | IMPLEMENTED |\n| FR-001 | b | IMPLEMENTED |\n";
+        let docs = [doc("docs/req.md", "req", body)];
+        let diags = run_a(&c, &docs);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("duplicate key 'FR-001'")),
+            "{diags:#?}"
+        );
+    }
+
+    #[test]
+    fn invalid_pattern_and_enum_are_doc304() {
+        let c = configured(serde_json::json!({}));
+        let body = "# Requirements\n\n## Requirement List\n\n| ID | Requirement | Status |\n|---|---|---|\n| FR-1 | a | DONE |\n";
+        let docs = [doc("docs/req.md", "req", body)];
+        let diags = run_a(&c, &docs);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("does not match pattern")),
+            "{diags:#?}"
+        );
+        assert!(
+            diags.iter().any(|d| d.message.contains("is not one of")),
+            "{diags:#?}"
+        );
+    }
+
+    #[test]
+    fn empty_required_cell_is_doc304() {
+        let c = configured(serde_json::json!({}));
+        let body = "# Requirements\n\n## Requirement List\n\n| ID | Requirement | Status |\n|---|---|---|\n| FR-001 |  | IMPLEMENTED |\n";
+        let docs = [doc("docs/req.md", "req", body)];
+        let diags = run_a(&c, &docs);
+        assert!(
+            diags.iter().any(|d| d
+                .message
+                .contains("empty required cell in column 'Requirement'")),
+            "{diags:#?}"
+        );
+    }
+
+    #[test]
+    fn table_in_code_fence_is_never_selected() {
+        let c = configured(serde_json::json!({}));
+        let body = "# Requirements\n\n## Requirement List\n\n```md\n| ID | Requirement | Status |\n|---|---|---|\n| FR-001 | a | IMPLEMENTED |\n```\n";
+        let docs = [doc("docs/req.md", "req", body)];
+        let diags = run_a(&c, &docs);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("target table not found")),
+            "{diags:#?}"
+        );
+    }
+
+    #[test]
+    fn japanese_cells_are_compared_exactly() {
+        let c = configured(serde_json::json!({
+            "markdownTables": [{
+                "id": "reqs", "documentType": "req", "heading": "Requirement List",
+                "keyColumn": "ID",
+                "columns": { "Status": { "enum": ["実装済み", "一部実装"] } }
+            }]
+        }));
+        let ok = "# Requirements\n\n## Requirement List\n\n| ID | Status |\n|---|---|\n| FR-001 | 実装済み |\n";
+        let docs = [doc("docs/req.md", "req", ok)];
+        assert!(run_a(&c, &docs).is_empty());
+        let bad = "# Requirements\n\n## Requirement List\n\n| ID | Status |\n|---|---|\n| FR-001 | 未実装 |\n";
+        let docs = [doc("docs/req.md", "req", bad)];
+        assert!(run_a(&c, &docs)
+            .iter()
+            .any(|d| d.message.contains("is not one of")));
+    }
+
+    #[test]
+    fn no_configured_tables_means_no_diagnostics() {
+        let c = base(serde_json::json!({}));
+        let docs = [doc("docs/req.md", "req", "# Requirements\n\nanything\n")];
+        assert!(run_a(&c, &docs).is_empty());
+    }
+
+    #[test]
+    fn empty_key_is_reported_without_a_key_column_constraint() {
+        // keyColumn alone (no requiredColumns, no columns entry) still makes an
+        // empty key cell an error: a blank ID is neither unique-checkable nor
+        // comparable and must never be skipped.
+        let c = configured(serde_json::json!({
+            "markdownTables": [{
+                "id": "reqs", "documentType": "req", "heading": "Requirement List",
+                "keyColumn": "ID"
+            }]
+        }));
+        let body = "# Requirements\n\n## Requirement List\n\n| ID | Status |\n|---|---|\n|  | IMPLEMENTED |\n";
+        let docs = [doc("docs/req.md", "req", body)];
+        let diags = run_a(&c, &docs);
+        assert_eq!(ids(&diags), vec!["DOC304"], "{diags:#?}");
+        assert!(diags[0].message.contains("empty key cell"));
+    }
+
+    // ---- Lane B ----
+
+    fn trace_config(require_complete: bool) -> Contract {
+        configured(serde_json::json!({
+            "idTraceability": [{
+                "id": "req-trace",
+                "definitions": { "table": "reqs", "column": "ID" },
+                "references": [{ "table": "acc", "column": "Requirement ID" }],
+                "requireComplete": require_complete
+            }]
+        }))
+    }
+
+    #[test]
+    fn valid_trace_passes() {
+        let c = trace_config(true);
+        let docs = [
+            doc("docs/req.md", "req", REQS_MD),
+            doc("docs/acceptance.md", "acceptance", ACC_MD),
+        ];
+        // FR-002 has no reference, so requireComplete reports exactly one.
+        let diags = run_b(&c, &docs);
+        assert_eq!(ids(&diags), vec!["DOC305"]);
+        assert!(diags[0]
+            .message
+            .contains("defined ID 'FR-002' has no reference"));
+    }
+
+    #[test]
+    fn undefined_reference_is_doc305() {
+        let c = trace_config(false);
+        let acc = "# Acceptance\n\n## Acceptance Table\n\n| Requirement ID | Status |\n|---|---|\n| FR-003 | IMPLEMENTED |\n";
+        let docs = [
+            doc("docs/req.md", "req", REQS_MD),
+            doc("docs/acceptance.md", "acceptance", acc),
+        ];
+        let diags = run_b(&c, &docs);
+        assert_eq!(ids(&diags), vec!["DOC305"]);
+        assert!(diags[0].message.contains("undefined reference 'FR-003'"));
+        assert_eq!(diags[0].path, "docs/acceptance.md");
+        assert!(diags[0].line.is_some());
+    }
+
+    #[test]
+    fn duplicate_definition_is_doc305() {
+        let c = trace_config(false);
+        let req = "# Requirements\n\n## Requirement List\n\n| ID | Requirement | Status |\n|---|---|---|\n| FR-001 | a | IMPLEMENTED |\n| FR-001 | b | IMPLEMENTED |\n";
+        let docs = [
+            doc("docs/req.md", "req", req),
+            doc("docs/acceptance.md", "acceptance", ACC_MD),
+        ];
+        let diags = run_b(&c, &docs);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("duplicate definition 'FR-001'")),
+            "{diags:#?}"
+        );
+    }
+
+    #[test]
+    fn range_notation_is_not_expanded_and_fails_closed() {
+        // Explicit ID sets are the supported minimum; a range-looking cell is
+        // a literal value, so it is an undefined reference unless literally
+        // defined. Never silently expanded or ignored.
+        let c = trace_config(false);
+        let acc = "# Acceptance\n\n## Acceptance Table\n\n| Requirement ID | Status |\n|---|---|\n| FR-001〜002 | IMPLEMENTED |\n";
+        let docs = [
+            doc("docs/req.md", "req", REQS_MD),
+            doc("docs/acceptance.md", "acceptance", acc),
+        ];
+        let diags = run_b(&c, &docs);
+        assert_eq!(ids(&diags), vec!["DOC305"]);
+        assert!(diags[0]
+            .message
+            .contains("undefined reference 'FR-001〜002'"));
+    }
+
+    // ---- Lane C ----
+
+    fn comparison_config(require_value: bool) -> Contract {
+        configured(serde_json::json!({
+            "tableComparisons": [{
+                "id": "req-status",
+                "canonical": { "table": "reqs", "keyColumn": "ID" },
+                "transcription": { "table": "acc", "keyColumn": "Requirement ID" },
+                "columns": { "Status": "Status" },
+                "requireValue": require_value
+            }]
+        }))
+    }
+
+    #[test]
+    fn matching_values_pass() {
+        let c = comparison_config(false);
+        let docs = [
+            doc("docs/req.md", "req", REQS_MD),
+            doc("docs/acceptance.md", "acceptance", ACC_MD),
+        ];
+        assert!(run_c(&c, &docs).is_empty(), "{:#?}", run_c(&c, &docs));
+    }
+
+    #[test]
+    fn mismatch_reports_both_locations_and_values() {
+        let c = comparison_config(false);
+        let acc = "# Acceptance\n\n## Acceptance Table\n\n| Requirement ID | Status |\n|---|---|\n| FR-001 | NOT_IMPLEMENTED |\n";
+        let docs = [
+            doc("docs/req.md", "req", REQS_MD),
+            doc("docs/acceptance.md", "acceptance", acc),
+        ];
+        let diags = run_c(&c, &docs);
+        assert_eq!(ids(&diags), vec!["DOC302"]);
+        let d = &diags[0];
+        assert_eq!(d.path, "docs/acceptance.md");
+        assert!(d.line.is_some());
+        assert!(d
+            .message
+            .contains("value mismatch (req-status) for key 'FR-001'"));
+        assert!(d.message.contains("canonical 'IMPLEMENTED'"));
+        assert!(d.message.contains("transcription 'NOT_IMPLEMENTED'"));
+        assert!(d.expected.as_deref().unwrap().contains("docs/req.md"));
+        assert_eq!(d.actual.as_deref(), Some("NOT_IMPLEMENTED"));
+        assert_eq!(
+            d.contract_ref.as_deref(),
+            Some("tableComparisons[req-status]")
+        );
+    }
+
+    #[test]
+    fn duplicate_canonical_key_is_doc302() {
+        let c = comparison_config(false);
+        let req = "# Requirements\n\n## Requirement List\n\n| ID | Requirement | Status |\n|---|---|---|\n| FR-001 | a | IMPLEMENTED |\n| FR-001 | b | IMPLEMENTED |\n";
+        let docs = [
+            doc("docs/req.md", "req", req),
+            doc("docs/acceptance.md", "acceptance", ACC_MD),
+        ];
+        let diags = run_c(&c, &docs);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("duplicate canonical key 'FR-001'")),
+            "{diags:#?}"
+        );
+    }
+
+    #[test]
+    fn missing_transcription_reported_only_when_required() {
+        let docs = [
+            doc("docs/req.md", "req", REQS_MD),
+            doc("docs/acceptance.md", "acceptance", ACC_MD),
+        ];
+        // FR-002 has no transcription row: silent by default (a referencing
+        // document is not forced to transcribe), reported with requireValue.
+        assert!(run_c(&comparison_config(false), &docs).is_empty());
+        let diags = run_c(&comparison_config(true), &docs);
+        assert!(
+            diags.iter().any(|d| d.message.contains("key 'FR-002'")
+                && d.message.contains("no transcription row")),
+            "{diags:#?}"
+        );
+    }
+
+    #[test]
+    fn transcription_only_key_reported_only_when_required() {
+        let acc = "# Acceptance\n\n## Acceptance Table\n\n| Requirement ID | Status |\n|---|---|\n| FR-001 | IMPLEMENTED |\n| FR-999 | IMPLEMENTED |\n";
+        let docs = [
+            doc("docs/req.md", "req", REQS_MD),
+            doc("docs/acceptance.md", "acceptance", acc),
+        ];
+        assert!(run_c(&comparison_config(false), &docs).is_empty());
+        let diags = run_c(&comparison_config(true), &docs);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("transcription key 'FR-999'")),
+            "{diags:#?}"
+        );
+    }
+
+    #[test]
+    fn empty_value_is_missing_not_a_mismatch() {
+        let c = comparison_config(false);
+        let acc = "# Acceptance\n\n## Acceptance Table\n\n| Requirement ID | Status |\n|---|---|\n| FR-001 |  |\n";
+        let docs = [
+            doc("docs/req.md", "req", REQS_MD),
+            doc("docs/acceptance.md", "acceptance", acc),
+        ];
+        let diags = run_c(&c, &docs);
+        assert_eq!(ids(&diags), vec!["DOC302"]);
+        assert!(diags[0].message.contains("missing value"));
+        assert!(!diags[0]
+            .message
+            .contains("canonical 'IMPLEMENTED', transcription"));
+    }
+
+    #[test]
+    fn empty_canonical_key_is_reported_in_comparison() {
+        let c = comparison_config(false);
+        let req = "# Requirements\n\n## Requirement List\n\n| ID | Requirement | Status |\n|---|---|---|\n|  | a | IMPLEMENTED |\n";
+        let docs = [
+            doc("docs/req.md", "req", req),
+            doc("docs/acceptance.md", "acceptance", ACC_MD),
+        ];
+        let diags = run_c(&c, &docs);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.id == "DOC302" && d.message.contains("empty canonical key cell")),
+            "{diags:#?}"
+        );
+    }
+
+    #[test]
+    fn non_target_document_type_is_ignored() {
+        let c = configured(serde_json::json!({}));
+        // A table under the same heading in an unconfigured document type
+        // must not be selected or diagnosed.
+        let docs = [doc("docs/other.md", "other", REQS_MD)];
+        let diags = run_a(&c, &docs);
+        assert!(
+            diags.iter().all(|d| d.path != "docs/other.md"),
+            "{diags:#?}"
+        );
+    }
+}
