@@ -803,3 +803,85 @@ fn weakened_markdown_table_contract_fails_via_cli() {
         "expected a DOC202 naming the removed trace rule, got: {messages:?}"
     );
 }
+
+/// CLI-level F07 case: dropping an opt-in idTraceability setting from the
+/// candidate contract must be caught against the trusted contract and exit 1.
+#[test]
+fn relaxed_id_traceability_settings_fail() {
+    require_git();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    init_repo(root);
+    write(
+        root,
+        "documentation.contract.json",
+        r#"{
+          "schemaVersion": 1,
+          "documentTypes": [{"name": "guide", "paths": ["docs/*.md"]}],
+          "markdownTables": [
+            {"id": "defs", "documentType": "guide", "heading": "Defs", "keyColumn": "ID"},
+            {"id": "refs", "documentType": "guide", "heading": "Refs", "keyColumn": "ID"}
+          ],
+          "idTraceability": [{
+            "id": "trace",
+            "definitions": {"table": "defs", "column": "ID"},
+            "references": [{"table": "refs", "column": "ID"}]
+          }]
+        }"#,
+    );
+    write(
+        root,
+        "docs/defs.md",
+        "# Defs\n\n## Defs\n\n| ID |\n|---|\n| X-001 |\n",
+    );
+    write(
+        root,
+        "docs/refs.md",
+        "# Refs\n\n## Refs\n\n| ID |\n|---|\n| X-001 |\n",
+    );
+    commit_all(root, "candidate without range expansion");
+    // Trusted contract requires the opt-in range expansion the candidate dropped.
+    write(
+        root,
+        "trusted.json",
+        r#"{
+          "schemaVersion": 1,
+          "documentTypes": [{"name": "guide", "paths": ["docs/*.md"]}],
+          "markdownTables": [
+            {"id": "defs", "documentType": "guide", "heading": "Defs", "keyColumn": "ID"},
+            {"id": "refs", "documentType": "guide", "heading": "Refs", "keyColumn": "ID"}
+          ],
+          "idTraceability": [{
+            "id": "trace",
+            "definitions": {"table": "defs", "column": "ID"},
+            "references": [{"table": "refs", "column": "ID"}],
+            "referenceParsing": {"mode": "extract", "expandRanges": true},
+            "prefixScope": {"include": ["X"]}
+          }]
+        }"#,
+    );
+    let trusted = root.join("trusted.json");
+    let out = check(
+        root,
+        &[
+            "--base",
+            "HEAD",
+            "--trusted-contract",
+            trusted.to_str().unwrap(),
+            "--format",
+            "json-report",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let r = report(&out);
+    assert_eq!(r["verification"]["outcome"], "fail");
+    assert_eq!(check_entry(&r, "trusted-contract")["result"], "fail");
+    assert!(
+        r["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == "DOC202"),
+        "expected DOC202: {r}"
+    );
+}

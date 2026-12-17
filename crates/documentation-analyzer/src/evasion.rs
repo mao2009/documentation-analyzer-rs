@@ -1077,6 +1077,112 @@ mod tests {
         );
     }
 
+    fn trace_contract(tables: serde_json::Value, trace: serde_json::Value) -> Contract {
+        serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "documentTypes": [{"name": "guide", "paths": ["docs/*.md"]}],
+            "changeRequirements": [],
+            "protected": {"paths": []},
+            "markdownTables": tables,
+            "idTraceability": [trace]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn id_traceability_extensions_are_doc202_protected() {
+        let tables = json!([
+            {"id":"defs","documentType":"guide","heading":"Defs","keyColumn":"ID"},
+            {"id":"refs","documentType":"guide","heading":"Refs","keyColumn":"ID"}
+        ]);
+        let trusted_trace = json!({
+            "id": "trace",
+            "definitions": {"table":"defs","column":"ID"},
+            "references": [{"table":"refs","column":"ID"}],
+            "requireComplete": true,
+            "referenceParsing": {"mode":"extract","expandRanges":true},
+            "prefixScope": {"include":["X"],"exclude":["Y"]}
+        });
+        let trace = |patch: serde_json::Value| {
+            let mut t = trusted_trace.clone();
+            for (k, v) in patch.as_object().expect("object") {
+                t[k] = v.clone();
+            }
+            t
+        };
+        let mut changed_tables = tables.clone();
+        changed_tables[1]["heading"] = json!("Other Refs");
+        let cases: Vec<(&str, serde_json::Value, serde_json::Value)> = vec![
+            (
+                "expandRanges disabled",
+                trace(json!({"referenceParsing":{"mode":"extract","expandRanges":false}})),
+                tables.clone(),
+            ),
+            (
+                "extraction mode changed",
+                trace(json!({"referenceParsing":{"mode":"exact","expandRanges":true}})),
+                tables.clone(),
+            ),
+            (
+                "referenceParsing removed",
+                trace(json!({"referenceParsing": null})),
+                tables.clone(),
+            ),
+            (
+                "prefix include changed",
+                trace(json!({"prefixScope":{"include":["X2"],"exclude":["Y"]}})),
+                tables.clone(),
+            ),
+            (
+                "prefix exclude removed",
+                trace(json!({"prefixScope":{"include":["X"]}})),
+                tables.clone(),
+            ),
+            (
+                "prefixScope removed",
+                trace(json!({"prefixScope": null})),
+                tables.clone(),
+            ),
+            (
+                "requireComplete removed",
+                trace(json!({"requireComplete": false})),
+                tables.clone(),
+            ),
+            (
+                "rule id changed",
+                trace(json!({"id":"renamed"})),
+                tables.clone(),
+            ),
+            (
+                "reference table changed",
+                trace(json!({"references":[{"table":"defs","column":"ID"}]})),
+                tables.clone(),
+            ),
+            (
+                "definition column changed",
+                trace(json!({"definitions":{"table":"defs","column":"Other"}})),
+                tables.clone(),
+            ),
+            (
+                "indirect table change",
+                trusted_trace.clone(),
+                changed_tables,
+            ),
+        ];
+        for (name, candidate_trace, candidate_tables) in cases {
+            let trusted = trace_contract(tables.clone(), trusted_trace.clone());
+            let candidate = trace_contract(candidate_tables, candidate_trace);
+            let mut diags = Vec::new();
+            check_against_trusted(Path::new("."), &trusted, &candidate, &[], &mut diags);
+            assert!(
+                doc202s(&diags)
+                    .iter()
+                    .any(|d| !d.actual.as_deref().unwrap_or("").is_empty()),
+                "case '{name}' must be DOC202-protected, got: {diags:?}"
+            );
+        }
+    }
+
     #[test]
     fn exception_swap_at_equal_length_is_doc205() {
         let mk = |entries: serde_json::Value| {
@@ -2418,5 +2524,88 @@ mod tests {
             diags.is_empty(),
             "adding a rule only tightens, must be silent, got {diags:?}"
         );
+    }
+
+    #[test]
+    fn markdown_table_definition_sources_and_document_paths_are_protected() {
+        let table = |document: Option<&str>| {
+            let mut t = json!({
+                "id": "reqs", "documentType": "req", "heading": "Requirements", "keyColumn": "ID"
+            });
+            if let Some(d) = document {
+                t["document"] = json!(d);
+            }
+            t
+        };
+        let trace = |defs: serde_json::Value, require_complete: bool| {
+            json!({
+                "id": "trace", "definitions": defs,
+                "references": [{ "table": "reqs", "column": "ID" }],
+                "requireComplete": require_complete
+            })
+        };
+        let trusted = table_contract(
+            json!([table(Some("docs/req.md"))]),
+            json!([trace(
+                json!([{ "table": "reqs", "column": "ID" }, { "table": "reqs", "column": "Status" }]),
+                true
+            )]),
+            json!([]),
+        );
+        let candidates = vec![
+            (
+                "definition source removed",
+                table_contract(
+                    json!([table(Some("docs/req.md"))]),
+                    json!([trace(json!([{ "table": "reqs", "column": "ID" }]), true)]),
+                    json!([]),
+                ),
+            ),
+            (
+                "document path removed",
+                table_contract(
+                    json!([table(None)]),
+                    json!([trace(
+                        json!([{ "table": "reqs", "column": "ID" }, { "table": "reqs", "column": "Status" }]),
+                        true
+                    )]),
+                    json!([]),
+                ),
+            ),
+            (
+                "document path changed",
+                table_contract(
+                    json!([table(Some("docs/other.md"))]),
+                    json!([trace(
+                        json!([{ "table": "reqs", "column": "ID" }, { "table": "reqs", "column": "Status" }]),
+                        true
+                    )]),
+                    json!([]),
+                ),
+            ),
+            (
+                "requireComplete removed",
+                table_contract(
+                    json!([table(Some("docs/req.md"))]),
+                    json!([trace(
+                        json!([{ "table": "reqs", "column": "ID" }, { "table": "reqs", "column": "Status" }]),
+                        false
+                    )]),
+                    json!([]),
+                ),
+            ),
+        ];
+        for (label, candidate) in candidates {
+            let mut diags = Vec::new();
+            check_against_trusted(Path::new("."), &trusted, &candidate, &[], &mut diags);
+            assert!(
+                !doc202s(&diags).is_empty(),
+                "{label}: extension change must be DOC202, got {diags:?}"
+            );
+        }
+        // Identical extended contract stays silent.
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &trusted, &trusted, &[], &mut diags);
+        assert!(diags.is_empty(), "identical must be silent, got {diags:?}");
     }
 }

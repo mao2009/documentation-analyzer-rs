@@ -18,10 +18,11 @@
 //! An absent or empty contract section disables its pass entirely, so
 //! existing contracts behave exactly as before.
 
-use documentation_contract::{Contract, MarkdownTable, TableComparison};
+use documentation_contract::{Contract, MarkdownTable, ReferenceMode, TableComparison};
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::ids::{self, RefItem};
 use crate::markdown::{normalize_heading, Table};
 use crate::{AnalyzedDocument, Diagnostic, Severity};
 
@@ -48,6 +49,11 @@ fn select<'a>(
         if doc.document_type.as_deref() != Some(cfg.document_type.as_str()) {
             continue;
         }
+        if let Some(wanted_path) = &cfg.document {
+            if doc.rel != *wanted_path {
+                continue;
+            }
+        }
         for table in &doc.parsed.tables {
             if table.heading.as_deref().map(normalize_heading).as_deref() == Some(want.as_str()) {
                 found.push(Selected { doc, table });
@@ -56,13 +62,23 @@ fn select<'a>(
     }
     match found.len() {
         0 => Err(format!(
-            "target table not found (documentType '{}', heading '{}')",
-            cfg.document_type, cfg.heading
+            "target table not found (documentType '{}', heading '{}'{} )",
+            cfg.document_type,
+            cfg.heading,
+            cfg.document
+                .as_ref()
+                .map(|d| format!(", document '{d}'"))
+                .unwrap_or_default()
         )),
         1 => Ok(found.pop().expect("one match")),
         n => Err(format!(
-            "target table is ambiguous: {n} tables match documentType '{}', heading '{}'",
-            cfg.document_type, cfg.heading
+            "target table is ambiguous: {n} tables match documentType '{}', heading '{}'{}",
+            cfg.document_type,
+            cfg.heading,
+            cfg.document
+                .as_ref()
+                .map(|d| format!(", document '{d}'"))
+                .unwrap_or_default()
         )),
     }
 }
@@ -464,71 +480,113 @@ pub fn check_id_traceability(
     documents: &[AnalyzedDocument],
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    check_id_traceability_with_budget(
+        contract,
+        documents,
+        diagnostics,
+        ids::MAX_TOTAL_EXPANDED_BYTES as u128,
+    );
+}
+
+/// Same pass with an explicit verification-wide byte budget. The budget is
+/// shared by every rule (diagnostics from all rules stay alive in the same
+/// vector), so it is created once here and never restored per rule. A
+/// parameter instead of a contract field keeps the public contract unchanged;
+/// tests use a small value to prove the accumulation without large data.
+fn check_id_traceability_with_budget(
+    contract: &Contract,
+    documents: &[AnalyzedDocument],
+    diagnostics: &mut Vec<Diagnostic>,
+    total_byte_budget: u128,
+) {
+    let mut total_bytes_budget = total_byte_budget;
     for trace in &contract.id_traceability {
         let contract_ref = format!("idTraceability[{}]", trace.id);
-        let Some(def) = select_by_id(contract, &trace.definitions.table, documents) else {
-            continue;
-        };
-        let Some(def_idx) = column_index(&def.table.header, &trace.definitions.column) else {
-            push(
-                diagnostics,
-                "DOC305",
-                def.doc.document_type.as_deref(),
-                &def.doc.rel,
-                Some(def.table.line),
-                &contract_ref,
-                format!(
-                    "id traceability ({}): definition column '{}' is absent from table '{}'",
-                    trace.id,
-                    trace.definitions.column.trim(),
-                    trace.definitions.table
-                ),
-                Some(trace.definitions.column.trim().to_string()),
-                Some("absent".to_string()),
-            );
-            continue;
-        };
-
-        let mut defined: BTreeMap<String, u32> = BTreeMap::new();
-        for row in &def.table.rows {
-            let value = row.cells.get(def_idx).map(|c| c.trim()).unwrap_or("");
-            if value.is_empty() {
+        // Registry: the union of every configured definition source. A
+        // source that cannot be selected or lacks its column makes the
+        // registry incomplete, which is never treated as a complete (or
+        // empty) registry.
+        let mut defined: BTreeMap<String, (String, u32, String)> = BTreeMap::new();
+        let mut registry_complete = true;
+        for source in trace.definitions.as_slice() {
+            let Some(def) = select_by_id(contract, &source.table, documents) else {
+                registry_complete = false;
+                continue;
+            };
+            let Some(def_idx) = column_index(&def.table.header, &source.column) else {
+                registry_complete = false;
                 push(
                     diagnostics,
                     "DOC305",
                     def.doc.document_type.as_deref(),
                     &def.doc.rel,
-                    Some(row.line),
+                    Some(def.table.line),
                     &contract_ref,
                     format!(
-                        "id traceability ({}): empty definition in column '{}'",
+                        "id traceability ({}): definition column '{}' is absent from table '{}'",
                         trace.id,
-                        trace.definitions.column.trim()
+                        source.column.trim(),
+                        source.table
                     ),
-                    Some("defined ID".to_string()),
-                    Some("empty".to_string()),
+                    Some(source.column.trim().to_string()),
+                    Some("absent".to_string()),
                 );
                 continue;
-            }
-            if let Some(first) = defined.get(value) {
-                push(
-                    diagnostics,
-                    "DOC305",
-                    def.doc.document_type.as_deref(),
-                    &def.doc.rel,
-                    Some(row.line),
-                    &contract_ref,
-                    format!(
-                        "id traceability ({}): duplicate definition '{value}' (first at line {first})",
-                        trace.id
-                    ),
-                    Some("unique definition".to_string()),
-                    Some(value.to_string()),
-                );
-            } else {
-                defined.insert(value.to_string(), row.line);
+            };
+            for row in &def.table.rows {
+                let value = row.cells.get(def_idx).map(|c| c.trim()).unwrap_or("");
+                if value.is_empty() {
+                    push(
+                        diagnostics,
+                        "DOC305",
+                        def.doc.document_type.as_deref(),
+                        &def.doc.rel,
+                        Some(row.line),
+                        &contract_ref,
+                        format!(
+                            "id traceability ({}): empty definition in column '{}'",
+                            trace.id,
+                            source.column.trim()
+                        ),
+                        Some("defined ID".to_string()),
+                        Some("empty".to_string()),
+                    );
+                    continue;
+                }
+                if let Some((first_path, first_line, first_where)) = defined.get(value) {
+                    push(
+                        diagnostics,
+                        "DOC305",
+                        def.doc.document_type.as_deref(),
+                        &def.doc.rel,
+                        Some(row.line),
+                        &contract_ref,
+                        format!(
+                            "id traceability ({}): duplicate definition '{value}' at {}:{} (first at {first_path}:{first_line} {first_where})",
+                            trace.id, def.doc.rel, row.line
+                        ),
+                        Some("unique definition".to_string()),
+                        Some(value.to_string()),
+                    );
+                } else {
+                    defined.insert(
+                        value.to_string(),
+                        (
+                            def.doc.rel.clone(),
+                            row.line,
+                            format!("{}.{}", source.table, source.column.trim()),
+                        ),
+                    );
+                }
             }
         }
+
+        let parsing = trace.reference_parsing.as_ref();
+        let extract = parsing.is_some_and(|p| p.mode == ReferenceMode::Extract);
+        let expand_ranges = parsing.is_some_and(|p| p.expand_ranges);
+        let scope = trace.prefix_scope.as_ref();
+        let mut expansion_budget = ids::MAX_EXPANDED_IDS_PER_RULE;
+        let mut expansion_bytes_budget = ids::MAX_EXPANDED_BYTES_PER_RULE as u128;
 
         let mut referenced: BTreeSet<String> = BTreeSet::new();
         for reference in &trace.references {
@@ -559,8 +617,12 @@ pub fn check_id_traceability(
                 if value.is_empty() {
                     continue;
                 }
-                referenced.insert(value.to_string());
-                if !defined.contains_key(value) {
+                let parsed = if extract {
+                    ids::parse_extract(value, expand_ranges, scope)
+                } else {
+                    ids::parse_exact(value, expand_ranges, scope)
+                };
+                for problem in &parsed.problems {
                     push(
                         diagnostics,
                         "DOC305",
@@ -568,37 +630,245 @@ pub fn check_id_traceability(
                         &sel.doc.rel,
                         Some(row.line),
                         &contract_ref,
-                        format!(
-                            "id traceability ({}): undefined reference '{value}' (not defined in '{}' column '{}')",
-                            trace.id,
-                            trace.definitions.table,
-                            trace.definitions.column.trim()
-                        ),
-                        Some("defined ID".to_string()),
+                        format!("id traceability ({}): {}", trace.id, problem.describe()),
+                        Some("well-formed ID reference".to_string()),
                         Some(value.to_string()),
                     );
+                }
+                for item in &parsed.items {
+                    match item {
+                        RefItem::Literal(literal) => {
+                            referenced.insert(literal.clone());
+                            if !defined.contains_key(literal) {
+                                push(
+                                    diagnostics,
+                                    "DOC305",
+                                    sel.doc.document_type.as_deref(),
+                                    &sel.doc.rel,
+                                    Some(row.line),
+                                    &contract_ref,
+                                    format!(
+                                        "id traceability ({}): undefined reference '{literal}' (not defined in the configured definition registry)",
+                                        trace.id
+                                    ),
+                                    Some("defined ID".to_string()),
+                                    Some(literal.clone()),
+                                );
+                            }
+                        }
+                        RefItem::Id(token) => {
+                            let id = token.value();
+                            match ids::classify_prefix(scope, &token.prefix) {
+                                ids::PrefixClass::Included => {
+                                    referenced.insert(id.clone());
+                                    if !defined.contains_key(&id) {
+                                        push(
+                                            diagnostics,
+                                            "DOC305",
+                                            sel.doc.document_type.as_deref(),
+                                            &sel.doc.rel,
+                                            Some(row.line),
+                                            &contract_ref,
+                                            format!(
+                                                "id traceability ({}): undefined reference '{id}' (not defined in the configured definition registry)",
+                                                trace.id
+                                            ),
+                                            Some("defined ID".to_string()),
+                                            Some(id),
+                                        );
+                                    }
+                                }
+                                // Explicitly excluded: never validated here and
+                                // never reported as verified by this rule.
+                                // Explicitly excluded: never validated here and
+                                // never counted as a verified correspondence
+                                // for requireComplete (DOC-R40). The definition
+                                // set itself is not shrunk.
+                                ids::PrefixClass::Excluded => {}
+                                ids::PrefixClass::Unknown => {
+                                    push(
+                                        diagnostics,
+                                        "DOC305",
+                                        sel.doc.document_type.as_deref(),
+                                        &sel.doc.rel,
+                                        Some(row.line),
+                                        &contract_ref,
+                                        format!(
+                                            "id traceability ({}): unknown prefix '{}' in reference '{id}' (not listed in prefixScope.include/exclude)",
+                                            trace.id, token.prefix
+                                        ),
+                                        Some("declared prefix".to_string()),
+                                        Some(token.prefix.clone()),
+                                    );
+                                }
+                            }
+                        }
+                        RefItem::Range(range) => {
+                            let class = ids::classify_prefix(scope, &range.prefix);
+                            if class == ids::PrefixClass::Unknown {
+                                push(
+                                    diagnostics,
+                                    "DOC305",
+                                    sel.doc.document_type.as_deref(),
+                                    &sel.doc.rel,
+                                    Some(row.line),
+                                    &contract_ref,
+                                    format!(
+                                        "id traceability ({}): unknown prefix '{}' in ID range (not listed in prefixScope.include/exclude)",
+                                        trace.id, range.prefix
+                                    ),
+                                    Some("declared prefix".to_string()),
+                                    Some(range.prefix.clone()),
+                                );
+                                continue;
+                            }
+                            // Explicitly excluded: never validated by this
+                            // rule and never counted as a verified
+                            // correspondence (DOC-R40), so do not expand it.
+                            if class == ids::PrefixClass::Excluded {
+                                continue;
+                            }
+                            let Some(planned_bytes) = range.planned_bytes() else {
+                                push(
+                                    diagnostics,
+                                    "DOC305",
+                                    sel.doc.document_type.as_deref(),
+                                    &sel.doc.rel,
+                                    Some(row.line),
+                                    &contract_ref,
+                                    format!(
+                                        "id traceability ({}): ID range size computation overflowed; range is not expanded",
+                                        trace.id
+                                    ),
+                                    Some("representable range size".to_string()),
+                                    Some("overflow".to_string()),
+                                );
+                                continue;
+                            };
+                            if range.count() > expansion_budget {
+                                push(
+                                    diagnostics,
+                                    "DOC305",
+                                    sel.doc.document_type.as_deref(),
+                                    &sel.doc.rel,
+                                    Some(row.line),
+                                    &contract_ref,
+                                    format!(
+                                        "id traceability ({}): ID range expansion exceeds the cumulative limit of {} IDs for this rule",
+                                        trace.id,
+                                        ids::MAX_EXPANDED_IDS_PER_RULE
+                                    ),
+                                    Some("cumulative expansion limit".to_string()),
+                                    Some(range.count().to_string()),
+                                );
+                                continue;
+                            }
+                            if planned_bytes > expansion_bytes_budget {
+                                push(
+                                    diagnostics,
+                                    "DOC305",
+                                    sel.doc.document_type.as_deref(),
+                                    &sel.doc.rel,
+                                    Some(row.line),
+                                    &contract_ref,
+                                    format!(
+                                        "id traceability ({}): ID range expansion exceeds the cumulative byte limit of {} bytes for this rule",
+                                        trace.id,
+                                        ids::MAX_EXPANDED_BYTES_PER_RULE
+                                    ),
+                                    Some("cumulative expansion byte limit".to_string()),
+                                    Some(planned_bytes.to_string()),
+                                );
+                                continue;
+                            }
+                            // Verification-wide budget: diagnostics from every
+                            // rule stay in the shared vector, so the per-rule
+                            // budget alone does not bound retention. Never
+                            // restored when a rule ends and checked before any
+                            // ID is generated.
+                            if planned_bytes > total_bytes_budget {
+                                push(
+                                    diagnostics,
+                                    "DOC305",
+                                    sel.doc.document_type.as_deref(),
+                                    &sel.doc.rel,
+                                    Some(row.line),
+                                    &contract_ref,
+                                    format!(
+                                        "id traceability ({}): ID range expansion exceeds the verification-wide byte budget of {} bytes; range is not expanded",
+                                        trace.id,
+                                        ids::MAX_TOTAL_EXPANDED_BYTES
+                                    ),
+                                    Some("verification-wide byte budget".to_string()),
+                                    Some(planned_bytes.to_string()),
+                                );
+                                continue;
+                            }
+                            expansion_budget -= range.count();
+                            expansion_bytes_budget -= planned_bytes;
+                            total_bytes_budget -= planned_bytes;
+                            for id in range.expand() {
+                                referenced.insert(id.clone());
+                                if !defined.contains_key(&id) {
+                                    push(
+                                        diagnostics,
+                                        "DOC305",
+                                        sel.doc.document_type.as_deref(),
+                                        &sel.doc.rel,
+                                        Some(row.line),
+                                        &contract_ref,
+                                        format!(
+                                            "id traceability ({}): undefined reference '{id}' (expanded from an ID range; not defined in the configured definition registry)",
+                                            trace.id
+                                        ),
+                                        Some("defined ID".to_string()),
+                                        Some(id),
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
 
         if trace.require_complete {
-            for (value, line) in &defined {
-                if !referenced.contains(value) {
-                    push(
-                        diagnostics,
-                        "DOC305",
-                        def.doc.document_type.as_deref(),
-                        &def.doc.rel,
-                        Some(*line),
-                        &contract_ref,
-                        format!(
-                            "id traceability ({}): defined ID '{value}' has no reference",
-                            trace.id
-                        ),
-                        Some("at least one reference".to_string()),
-                        Some("none".to_string()),
-                    );
+            if registry_complete {
+                for (value, (path, line, _)) in &defined {
+                    if !referenced.contains(value) {
+                        push(
+                            diagnostics,
+                            "DOC305",
+                            None,
+                            path,
+                            Some(*line),
+                            &contract_ref,
+                            format!(
+                                "id traceability ({}): defined ID '{value}' has no reference",
+                                trace.id
+                            ),
+                            Some("at least one reference".to_string()),
+                            Some("none".to_string()),
+                        );
+                    }
                 }
+            } else {
+                // An incomplete registry cannot prove complete coverage:
+                // never let it look like an empty (fully covered) one.
+                push(
+                    diagnostics,
+                    "DOC305",
+                    None,
+                    ".",
+                    None,
+                    &contract_ref,
+                    format!(
+                        "id traceability ({}): definition registry incomplete (a configured table or column could not be verified); requireComplete is not evaluated",
+                        trace.id
+                    ),
+                    Some("complete definition registry".to_string()),
+                    Some("incomplete".to_string()),
+                );
             }
         }
     }
@@ -1181,6 +1451,125 @@ mod tests {
         assert!(diags[0].message.contains("empty key cell"));
     }
 
+    #[test]
+    fn multiple_definition_tables_form_one_registry() {
+        let c = base(serde_json::json!({
+            "markdownTables": [
+                { "id": "defs-a", "documentType": "req", "heading": "Requirement List", "keyColumn": "ID" },
+                { "id": "defs-b", "documentType": "req", "heading": "Second List", "keyColumn": "ID" },
+                { "id": "refs", "documentType": "acceptance", "heading": "Acceptance Table", "keyColumn": "Requirement ID" }
+            ],
+            "idTraceability": [{
+                "id": "trace",
+                "definitions": [
+                    { "table": "defs-a", "column": "ID" },
+                    { "table": "defs-b", "column": "ID" }
+                ],
+                "references": [{ "table": "refs", "column": "Requirement ID" }]
+            }]
+        }));
+        let req = "# Requirements\n\n## Requirement List\n\n| ID |\n|---|\n| X-001 |\n\n## Second List\n\n| ID |\n|---|\n| X-002 |\n";
+        let acc = "# Acceptance\n\n## Acceptance Table\n\n| Requirement ID |\n|---|\n| X-002 |\n";
+        let docs = [
+            doc("docs/req.md", "req", req),
+            doc("docs/acceptance.md", "acceptance", acc),
+        ];
+        assert!(run_b(&c, &docs).is_empty(), "{:#?}", run_b(&c, &docs));
+    }
+
+    #[test]
+    fn cross_table_duplicate_definition_is_doc305_with_both_locations() {
+        let c = base(serde_json::json!({
+            "markdownTables": [
+                { "id": "defs-a", "documentType": "req", "heading": "Requirement List", "keyColumn": "ID" },
+                { "id": "defs-b", "documentType": "req", "heading": "Second List", "keyColumn": "ID" }
+            ],
+            "idTraceability": [{
+                "id": "trace",
+                "definitions": [
+                    { "table": "defs-a", "column": "ID" },
+                    { "table": "defs-b", "column": "ID" }
+                ],
+                "references": [{ "table": "defs-a", "column": "ID" }]
+            }]
+        }));
+        let req = "# Requirements\n\n## Requirement List\n\n| ID |\n|---|\n| X-001 |\n\n## Second List\n\n| ID |\n|---|\n| X-001 |\n";
+        let docs = [doc("docs/req.md", "req", req)];
+        let diags = run_b(&c, &docs);
+        assert_eq!(ids(&diags), vec!["DOC305"], "{diags:#?}");
+        assert!(diags[0].message.contains("duplicate definition 'X-001'"));
+        assert!(diags[0].message.contains("first at docs/req.md:"));
+    }
+
+    #[test]
+    fn incomplete_registry_never_looks_complete() {
+        let c = base(serde_json::json!({
+            "markdownTables": [
+                { "id": "defs-a", "documentType": "req", "heading": "Requirement List", "keyColumn": "ID" }
+            ],
+            "idTraceability": [{
+                "id": "trace",
+                "definitions": [
+                    { "table": "defs-a", "column": "ID" },
+                    { "table": "defs-missing", "column": "ID" }
+                ],
+                "references": [{ "table": "defs-a", "column": "ID" }],
+                "requireComplete": true
+            }]
+        }));
+        // defs-missing is not declared, so its table cannot be selected.
+        let req = "# Requirements\n\n## Requirement List\n\n| ID |\n|---|\n| X-001 |\n";
+        let docs = [doc("docs/req.md", "req", req)];
+        let diags = run_b(&c, &docs);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("definition registry incomplete")),
+            "{diags:#?}"
+        );
+        assert!(
+            !diags.iter().any(|d| d.message.contains("has no reference")),
+            "incomplete registry must not be reported as uncovered: {diags:#?}"
+        );
+    }
+
+    #[test]
+    fn document_path_disambiguates_same_heading() {
+        let body = "# Doc\n\n## Requirement List\n\n| ID |\n|---|\n| X-001 |\n";
+        let docs = [doc("docs/a.md", "req", body), doc("docs/b.md", "req", body)];
+        // No document path: the heading matches two tables -> ambiguous.
+        let ambiguous = base(serde_json::json!({
+            "markdownTables": [{
+                "id": "t", "documentType": "req", "heading": "Requirement List", "keyColumn": "ID"
+            }]
+        }));
+        assert!(run_a(&ambiguous, &docs)
+            .iter()
+            .any(|d| d.message.contains("ambiguous")));
+        // Explicit document path narrows to exactly one table.
+        let narrowed = base(serde_json::json!({
+            "markdownTables": [{
+                "id": "t", "documentType": "req", "heading": "Requirement List",
+                "document": "docs/b.md", "keyColumn": "ID"
+            }]
+        }));
+        assert!(
+            run_a(&narrowed, &docs).is_empty(),
+            "{:#?}",
+            run_a(&narrowed, &docs)
+        );
+        // A path that matches no document is an error, never a pass.
+        let missing = base(serde_json::json!({
+            "markdownTables": [{
+                "id": "t", "documentType": "req", "heading": "Requirement List",
+                "document": "docs/none.md", "keyColumn": "ID"
+            }]
+        }));
+        assert!(run_a(&missing, &docs)
+            .iter()
+            .any(|d| d.message.contains("target table not found")));
+    }
+
     // ---- Lane B ----
 
     fn trace_config(require_complete: bool) -> Contract {
@@ -1257,6 +1646,518 @@ mod tests {
         assert!(diags[0]
             .message
             .contains("undefined reference 'FR-001〜002'"));
+    }
+
+    // ---- Lane B: range/extraction/scope matrix (DOC-F03/F04/F05) ----
+
+    fn trace_with(extra: serde_json::Value, require_complete: bool) -> Contract {
+        let mut trace = serde_json::json!({
+            "id": "trace",
+            "definitions": { "table": "defs", "column": "ID" },
+            "references": [{ "table": "refs", "column": "Requirement ID" }],
+        });
+        if require_complete {
+            trace["requireComplete"] = serde_json::json!(true);
+        }
+        for (k, v) in extra.as_object().expect("object") {
+            trace[k] = v.clone();
+        }
+        base(serde_json::json!({
+            "markdownTables": [
+                { "id": "defs", "documentType": "req", "heading": "Requirement List", "keyColumn": "ID" },
+                { "id": "refs", "documentType": "acceptance", "heading": "Acceptance Table", "keyColumn": "Requirement ID" }
+            ],
+            "idTraceability": [trace]
+        }))
+    }
+
+    fn run_trace(
+        extra: serde_json::Value,
+        require_complete: bool,
+        defs: &[&str],
+        refs: &[&str],
+    ) -> Vec<Diagnostic> {
+        let contract = trace_with(extra, require_complete);
+        let def_rows: String = defs.iter().map(|d| format!("| {d} |\n")).collect();
+        let ref_rows: String = refs.iter().map(|r| format!("| {r} |\n")).collect();
+        let documents = [
+            doc(
+                "docs/req.md",
+                "req",
+                &format!("# Requirements\n\n## Requirement List\n\n| ID |\n|---|\n{def_rows}"),
+            ),
+            doc(
+                "docs/acceptance.md",
+                "acceptance",
+                &format!(
+                    "# Acceptance\n\n## Acceptance Table\n\n| Requirement ID |\n|---|\n{ref_rows}"
+                ),
+            ),
+        ];
+        run_b(&contract, &documents)
+    }
+
+    fn ranges() -> serde_json::Value {
+        serde_json::json!({ "referenceParsing": { "expandRanges": true } })
+    }
+
+    fn extract_ranges() -> serde_json::Value {
+        serde_json::json!({ "referenceParsing": { "mode": "extract", "expandRanges": true } })
+    }
+
+    fn extract_only() -> serde_json::Value {
+        serde_json::json!({ "referenceParsing": { "mode": "extract" } })
+    }
+
+    fn scoped() -> serde_json::Value {
+        serde_json::json!({ "prefixScope": { "include": ["X"], "exclude": ["Y"] } })
+    }
+
+    #[test]
+    fn finite_range_grammar_matrix() {
+        struct Case {
+            cell: &'static str,
+            defs: &'static [&'static str],
+            ok: bool,
+            needle: &'static str,
+        }
+        let cases = [
+            Case {
+                cell: "X-001〜X-003",
+                defs: &["X-001", "X-002", "X-003"],
+                ok: true,
+                needle: "",
+            },
+            Case {
+                cell: "X-001〜003",
+                defs: &["X-001", "X-002", "X-003"],
+                ok: true,
+                needle: "",
+            },
+            Case {
+                cell: "X-001〜X-001",
+                defs: &["X-001"],
+                ok: true,
+                needle: "",
+            },
+            Case {
+                cell: "X-009〜012",
+                defs: &["X-009", "X-010", "X-011", "X-012"],
+                ok: true,
+                needle: "",
+            },
+            Case {
+                cell: "X-003〜001",
+                defs: &[],
+                ok: false,
+                needle: "reversed",
+            },
+            Case {
+                cell: "X-001〜Y-003",
+                defs: &[],
+                ok: false,
+                needle: "prefixes differ",
+            },
+            Case {
+                cell: "X-001〜03",
+                defs: &[],
+                ok: false,
+                needle: "digit widths",
+            },
+            Case {
+                cell: "X-001〜",
+                defs: &[],
+                ok: false,
+                needle: "range end",
+            },
+            Case {
+                cell: "X-001〜ABC",
+                defs: &[],
+                ok: false,
+                needle: "range end",
+            },
+            Case {
+                cell: "X-001〜X-003〜X-005",
+                defs: &[],
+                ok: false,
+                needle: "multiple range separators",
+            },
+        ];
+        for case in cases {
+            let diags = run_trace(ranges(), false, case.defs, &[case.cell]);
+            if case.ok {
+                assert!(diags.is_empty(), "{}: {diags:#?}", case.cell);
+            } else {
+                assert!(
+                    diags.iter().any(|d| d.message.contains(case.needle)),
+                    "{}: expected '{}', got {diags:#?}",
+                    case.cell,
+                    case.needle
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn range_boundary_1000_allowed_1001_rejected_without_partial_expansion() {
+        let defs: Vec<String> = (0..1000).map(|n| format!("X-{n:04}")).collect();
+        let defs: Vec<&str> = defs.iter().map(String::as_str).collect();
+        let ok = run_trace(ranges(), false, &defs, &["X-0000〜0999"]);
+        assert!(ok.is_empty(), "1,000 IDs must be allowed: {ok:#?}");
+        let over = run_trace(ranges(), false, &defs, &["X-0000〜1000"]);
+        assert!(
+            over.iter()
+                .any(|d| d.message.contains("exceeding the limit")),
+            "1,001 IDs must be rejected: {over:#?}"
+        );
+        assert!(
+            !over
+                .iter()
+                .any(|d| d.message.contains("undefined reference")),
+            "a rejected range must not be partially expanded: {over:#?}"
+        );
+    }
+
+    #[test]
+    fn range_overflow_and_huge_integers_fail_closed() {
+        let huge = "9".repeat(40);
+        let one = format!("{:0>40}", "1");
+        for cell in [format!("X-{one}〜{huge}"), format!("X-{huge}〜{one}")] {
+            let diags = run_trace(ranges(), false, &[], &[&cell]);
+            assert!(
+                diags.iter().any(|d| d.message.contains("overflows")),
+                "{cell}: {diags:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn undefined_id_inside_range_is_doc305() {
+        let diags = run_trace(ranges(), false, &["X-001", "X-003"], &["X-001〜003"]);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("undefined reference 'X-002'")),
+            "{diags:#?}"
+        );
+    }
+
+    #[test]
+    fn require_complete_uses_expanded_references() {
+        let diags = run_trace(
+            ranges(),
+            true,
+            &["X-001", "X-002", "X-003"],
+            &["X-001〜003"],
+        );
+        assert!(diags.is_empty(), "{diags:#?}");
+    }
+
+    #[test]
+    fn range_expansion_is_opt_in_and_range_notation_stays_literal() {
+        let diags = run_trace(serde_json::json!({}), false, &["X-001"], &["X-001〜002"]);
+        assert_eq!(ids(&diags), vec!["DOC305"], "{diags:#?}");
+        assert!(diags[0]
+            .message
+            .contains("undefined reference 'X-001〜002'"));
+    }
+
+    #[test]
+    fn multi_id_extraction_matrix() {
+        struct Case {
+            cell: &'static str,
+            defs: &'static [&'static str],
+            extra: fn() -> serde_json::Value,
+            ok: bool,
+            needle: &'static str,
+        }
+        let cases = [
+            Case {
+                cell: "X-001, X-003",
+                defs: &["X-001", "X-003"],
+                extra: extract_only,
+                ok: true,
+                needle: "",
+            },
+            Case {
+                cell: "X-001 / X-003",
+                defs: &["X-001", "X-003"],
+                extra: extract_only,
+                ok: true,
+                needle: "",
+            },
+            Case {
+                cell: "X-001とX-003を参照",
+                defs: &["X-001", "X-003"],
+                extra: extract_only,
+                ok: true,
+                needle: "",
+            },
+            Case {
+                cell: "X-001〜003, X-005",
+                defs: &["X-001", "X-002", "X-003", "X-005"],
+                extra: extract_ranges,
+                ok: true,
+                needle: "",
+            },
+            Case {
+                cell: "X-001, X-999",
+                defs: &["X-001"],
+                extra: extract_only,
+                ok: false,
+                needle: "undefined reference 'X-999'",
+            },
+            Case {
+                cell: "no ids here",
+                defs: &[],
+                extra: extract_only,
+                ok: false,
+                needle: "no ID found",
+            },
+            Case {
+                cell: "X-001〜003",
+                defs: &[],
+                extra: extract_only,
+                ok: false,
+                needle: "expandRanges is not enabled",
+            },
+            Case {
+                cell: "X-001〜Y-003",
+                defs: &[],
+                extra: extract_ranges,
+                ok: false,
+                needle: "prefixes differ",
+            },
+        ];
+        for case in cases {
+            let diags = run_trace((case.extra)(), false, case.defs, &[case.cell]);
+            if case.ok {
+                assert!(diags.is_empty(), "{}: {diags:#?}", case.cell);
+            } else {
+                assert!(
+                    diags.iter().any(|d| d.message.contains(case.needle)),
+                    "{}: expected '{}', got {diags:#?}",
+                    case.cell,
+                    case.needle
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_id_is_reported_even_beside_a_valid_one() {
+        let mut extra = extract_only();
+        extra["prefixScope"] = scoped()["prefixScope"].clone();
+        let diags = run_trace(extra, false, &["X-001"], &["X-001, X-ABC"]);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("malformed ID-like reference 'X-ABC'")),
+            "a malformed candidate must never be silently dropped: {diags:#?}"
+        );
+    }
+
+    #[test]
+    fn empty_reference_cell_is_skipped() {
+        let diags = run_trace(extract_only(), false, &[], &[""]);
+        assert!(diags.is_empty(), "{diags:#?}");
+    }
+
+    #[test]
+    fn prefix_scope_matrix() {
+        struct Case {
+            cell: &'static str,
+            extra: serde_json::Value,
+            ok: bool,
+            needle: &'static str,
+        }
+        let mut range_with_scope = extract_ranges();
+        range_with_scope["prefixScope"] = scoped()["prefixScope"].clone();
+        let cases = [
+            Case {
+                cell: "X-001",
+                extra: scoped(),
+                ok: true,
+                needle: "",
+            },
+            Case {
+                cell: "X-999",
+                extra: scoped(),
+                ok: false,
+                needle: "undefined reference 'X-999'",
+            },
+            Case {
+                cell: "Y-001",
+                extra: scoped(),
+                ok: true,
+                needle: "",
+            },
+            Case {
+                cell: "Z-001",
+                extra: scoped(),
+                ok: false,
+                needle: "unknown prefix 'Z'",
+            },
+            Case {
+                cell: "X-ABC",
+                extra: scoped(),
+                ok: false,
+                needle: "malformed ID-like reference",
+            },
+            Case {
+                cell: "X-001, X002",
+                extra: scoped(),
+                ok: false,
+                needle: "malformed ID-like reference",
+            },
+            Case {
+                cell: "X002",
+                extra: scoped(),
+                ok: false,
+                needle: "malformed ID-like reference",
+            },
+            Case {
+                cell: "X-001〜Y-003",
+                extra: range_with_scope,
+                ok: false,
+                needle: "prefixes differ",
+            },
+        ];
+        for case in cases {
+            let diags = run_trace(case.extra, false, &["X-001"], &[case.cell]);
+            if case.ok {
+                assert!(diags.is_empty(), "{}: {diags:#?}", case.cell);
+            } else {
+                assert!(
+                    diags.iter().any(|d| d.message.contains(case.needle)),
+                    "{}: expected '{}', got {diags:#?}",
+                    case.cell,
+                    case.needle
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_scope_does_not_shrink_require_complete() {
+        let diags = run_trace(scoped(), true, &["X-001", "Y-001"], &["Y-001"]);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("defined ID 'X-001' has no reference")),
+            "excluded prefixes must stay in the required definition set: {diags:#?}"
+        );
+        // DOC-R40: an excluded reference is not a verified correspondence, so
+        // it does not satisfy requireComplete; the definition itself stays.
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("defined ID 'Y-001' has no reference")),
+            "excluded reference must not count as correspondence: {diags:#?}"
+        );
+    }
+
+    #[test]
+    fn excluded_range_reference_does_not_satisfy_require_complete() {
+        let mut extra = scoped();
+        extra["referenceParsing"] = extract_ranges()["referenceParsing"].clone();
+        let diags = run_trace(extra, true, &["X-001", "Y-001", "Y-002"], &["Y-001〜002"]);
+        for id in ["Y-001", "Y-002"] {
+            assert!(
+                diags.iter().any(|d| d
+                    .message
+                    .contains(&format!("defined ID '{id}' has no reference"))),
+                "excluded range IDs must not count ({id}): {diags:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_rule_expansion_bytes_are_not_reset_per_rule() {
+        // Two rules each expand 10 IDs of 5 bytes (50 bytes). With a shared
+        // 60-byte verification budget the second rule must be rejected; if the
+        // budget were re-created per rule both would pass.
+        let contract = base(serde_json::json!({
+            "markdownTables": [
+                { "id": "d1", "documentType": "req", "heading": "Requirement List", "keyColumn": "ID" },
+                { "id": "d2", "documentType": "req", "heading": "Second List", "keyColumn": "ID" },
+                { "id": "r1", "documentType": "acceptance", "heading": "Acceptance Table", "keyColumn": "Requirement ID" }
+            ],
+            "idTraceability": [
+                {
+                    "id": "t1", "definitions": { "table": "d1", "column": "ID" },
+                    "references": [{ "table": "r1", "column": "Requirement ID" }],
+                    "referenceParsing": { "mode": "extract", "expandRanges": true }
+                },
+                {
+                    "id": "t2", "definitions": { "table": "d2", "column": "ID" },
+                    "references": [{ "table": "r1", "column": "Requirement ID" }],
+                    "referenceParsing": { "mode": "extract", "expandRanges": true }
+                }
+            ]
+        }));
+        let rows: String = (1..=10).map(|n| format!("| X-{n:03} |\n")).collect();
+        let documents = [
+            doc(
+                "docs/req.md",
+                "req",
+                &format!("# Requirements\n\n## Requirement List\n\n| ID |\n|---|\n{rows}\n## Second List\n\n| ID |\n|---|\n{rows}"),
+            ),
+            doc(
+                "docs/acceptance.md",
+                "acceptance",
+                "# Acceptance\n\n## Acceptance Table\n\n| Requirement ID |\n|---|\n| X-001〜010 |\n",
+            ),
+        ];
+        let mut diags = Vec::new();
+        check_id_traceability_with_budget(&contract, &documents, &mut diags, 60);
+        let global: Vec<&Diagnostic> = diags
+            .iter()
+            .filter(|d| d.message.contains("verification-wide byte budget"))
+            .collect();
+        assert_eq!(
+            global.len(),
+            1,
+            "exactly the second rule is rejected: {diags:#?}"
+        );
+        assert!(global[0].message.contains("t2"), "{:#?}", global[0]);
+        // A budget that fits both rules (100 bytes) keeps them both working.
+        let mut diags = Vec::new();
+        check_id_traceability_with_budget(&contract, &documents, &mut diags, 100);
+        assert!(diags.is_empty(), "{diags:#?}");
+    }
+
+    #[test]
+    fn range_byte_budget_rejects_before_expansion() {
+        // 1,000 IDs is within every ID cap, but a 20,000-byte prefix makes the
+        // generated text exceed the per-rule byte budget. Computing the plan
+        // needs no large allocation.
+        let prefix = "X".repeat(20_000);
+        let cell = format!("{prefix}-0000〜0999");
+        let diags = run_trace(extract_ranges(), false, &[], &[cell.as_str()]);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("cumulative byte limit")),
+            "{diags:#?}"
+        );
+    }
+
+    #[test]
+    fn cumulative_expansion_cap_is_enforced() {
+        let defs: Vec<String> = (0..1000).map(|n| format!("X-{n:04}")).collect();
+        let defs: Vec<&str> = defs.iter().map(String::as_str).collect();
+        let refs: Vec<&str> = std::iter::repeat_n("X-0000〜0999", 101).collect();
+        let diags = run_trace(ranges(), false, &defs, &refs);
+        let cap: Vec<&Diagnostic> = diags
+            .iter()
+            .filter(|d| d.message.contains("cumulative limit"))
+            .collect();
+        assert_eq!(
+            cap.len(),
+            1,
+            "exactly the 101st range is over the cap: {diags:#?}"
+        );
     }
 
     // ---- Lane C ----
