@@ -45,16 +45,16 @@ pub struct Contract {
     /// sub-check is independently opt-in with default off.
     #[serde(rename = "freshness", default)]
     pub freshness: Option<FreshnessConfig>,
-    /// Markdown tables selected as structured-data sources (ADR 0009).
+    /// Markdown tables selected as structured-data sources (ADR 0010).
     /// Absent or empty means the feature is off.
     #[serde(rename = "markdownTables", default)]
     pub markdown_tables: Vec<MarkdownTable>,
     /// ID definition/reference traceability across selected tables
-    /// (ADR 0009). Absent or empty means the feature is off.
+    /// (ADR 0010). Absent or empty means the feature is off.
     #[serde(rename = "idTraceability", default)]
     pub id_traceability: Vec<IdTraceability>,
     /// Canonical-vs-transcription value comparison across selected tables
-    /// (ADR 0009). Absent or empty means the feature is off.
+    /// (ADR 0010). Absent or empty means the feature is off.
     #[serde(rename = "tableComparisons", default)]
     pub table_comparisons: Vec<TableComparison>,
 }
@@ -271,7 +271,7 @@ fn default_entry_points() -> Vec<String> {
     vec!["README.md".to_string()]
 }
 
-/// A Markdown table selected as a structured-data source (ADR 0009).
+/// A Markdown table selected as a structured-data source (ADR 0010).
 /// Selection is by `documentType` plus the enclosing section `heading`; the
 /// heading must identify exactly one table (ambiguous or missing selections
 /// fail closed at check time).
@@ -319,7 +319,7 @@ pub struct ComparisonTableRef {
     pub key_column: Option<String>,
 }
 
-/// Canonical-vs-transcription comparison (ADR 0009). `columns` maps a
+/// Canonical-vs-transcription comparison (ADR 0010). `columns` maps a
 /// canonical column name to the transcription column that must repeat it; only
 /// the mapped columns are compared (never the whole row).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -346,7 +346,7 @@ pub struct IdColumnRef {
     pub column: String,
 }
 
-/// ID definition/reference traceability (ADR 0009): values in `definitions`
+/// ID definition/reference traceability (ADR 0010): values in `definitions`
 /// form the registry; every value in `references` must be registered. With
 /// `requireComplete`, every defined ID must also be referenced at least once.
 /// ID range notation is never expanded: a range-looking cell is treated as a

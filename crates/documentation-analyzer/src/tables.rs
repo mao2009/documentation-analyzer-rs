@@ -1,4 +1,4 @@
-//! Contract-driven Markdown table checks (ADR 0009).
+//! Contract-driven Markdown table checks (ADR 0010).
 //!
 //! Three opt-in passes share one extraction foundation
 //! (`markdown::ParsedMarkdown::tables`):
@@ -276,10 +276,31 @@ fn check_one_table(
             continue;
         }
 
-        // Key uniqueness (empty keys are reported below as empty cells).
+        // Key uniqueness. An empty key is always an error: it is neither
+        // unique-checkable nor comparable, so it must never be skipped just
+        // because the key column has no separate constraint entry.
+        let mut empty_key = false;
         if let Some(idx) = key_idx {
             let key = row.cells.get(idx).map(|c| c.trim()).unwrap_or("");
-            if !key.is_empty() {
+            if key.is_empty() {
+                empty_key = true;
+                push(
+                    diagnostics,
+                    "DOC304",
+                    dt,
+                    &doc.rel,
+                    Some(row.line),
+                    contract_ref,
+                    format!(
+                        "markdown table ({}) at {}: empty key cell in column '{}'",
+                        cfg.id,
+                        location(row.line),
+                        cfg.key_column.as_deref().unwrap_or("")
+                    ),
+                    Some("non-empty key".to_string()),
+                    Some("empty".to_string()),
+                );
+            } else {
                 if let Some(first) = seen_keys.get(key) {
                     push(
                         diagnostics,
@@ -314,7 +335,7 @@ fn check_one_table(
             let is_required_col = cfg.required_columns.iter().any(|c| c.trim() == name.trim());
             let required = constraint.required || is_key || is_required_col;
             if value.is_empty() {
-                if required {
+                if required && !(is_key && empty_key) {
                     push(
                         diagnostics,
                         "DOC304",
@@ -404,7 +425,7 @@ fn check_one_table(
                 continue;
             };
             let value = row.cells.get(idx).map(|c| c.trim()).unwrap_or("");
-            if value.is_empty() {
+            if value.is_empty() && !(key_idx == Some(idx) && empty_key) {
                 push(
                     diagnostics,
                     "DOC304",
@@ -865,6 +886,17 @@ fn keyed_rows<'a>(
     for row in &selected.table.rows {
         let key = row.cells.get(key_idx).map(|c| c.trim()).unwrap_or("");
         if key.is_empty() {
+            push(
+                diagnostics,
+                "DOC302",
+                selected.doc.document_type.as_deref(),
+                &selected.doc.rel,
+                Some(row.line),
+                contract_ref,
+                format!("value mismatch ({}): empty {side} key cell", cmp.id),
+                Some("non-empty key".to_string()),
+                Some("empty".to_string()),
+            );
             continue;
         }
         if let Some((first, _)) = map.get(key) {
@@ -1131,6 +1163,24 @@ mod tests {
         assert!(run_a(&c, &docs).is_empty());
     }
 
+    #[test]
+    fn empty_key_is_reported_without_a_key_column_constraint() {
+        // keyColumn alone (no requiredColumns, no columns entry) still makes an
+        // empty key cell an error: a blank ID is neither unique-checkable nor
+        // comparable and must never be skipped.
+        let c = configured(serde_json::json!({
+            "markdownTables": [{
+                "id": "reqs", "documentType": "req", "heading": "Requirement List",
+                "keyColumn": "ID"
+            }]
+        }));
+        let body = "# Requirements\n\n## Requirement List\n\n| ID | Status |\n|---|---|\n|  | IMPLEMENTED |\n";
+        let docs = [doc("docs/req.md", "req", body)];
+        let diags = run_a(&c, &docs);
+        assert_eq!(ids(&diags), vec!["DOC304"], "{diags:#?}");
+        assert!(diags[0].message.contains("empty key cell"));
+    }
+
     // ---- Lane B ----
 
     fn trace_config(require_complete: bool) -> Contract {
@@ -1324,6 +1374,23 @@ mod tests {
         assert!(!diags[0]
             .message
             .contains("canonical 'IMPLEMENTED', transcription"));
+    }
+
+    #[test]
+    fn empty_canonical_key_is_reported_in_comparison() {
+        let c = comparison_config(false);
+        let req = "# Requirements\n\n## Requirement List\n\n| ID | Requirement | Status |\n|---|---|---|\n|  | a | IMPLEMENTED |\n";
+        let docs = [
+            doc("docs/req.md", "req", req),
+            doc("docs/acceptance.md", "acceptance", ACC_MD),
+        ];
+        let diags = run_c(&c, &docs);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.id == "DOC302" && d.message.contains("empty canonical key cell")),
+            "{diags:#?}"
+        );
     }
 
     #[test]
