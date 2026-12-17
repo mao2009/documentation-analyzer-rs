@@ -233,7 +233,33 @@
               }
             }
           },
-          "requireComplete": { "type": "boolean" }
+          "requireComplete": { "type": "boolean" },
+          "referenceParsing": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "mode": { "enum": ["exact", "extract"] },
+              "expandRanges": { "type": "boolean" }
+            }
+          },
+          "prefixScope": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["include"],
+            "properties": {
+              "include": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]*$" }
+              },
+              "exclude": {
+                "type": "array",
+                "uniqueItems": true,
+                "items": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]*$" }
+              }
+            }
+          }
         }
       }
     },

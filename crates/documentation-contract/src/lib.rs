@@ -371,11 +371,48 @@ impl IdColumnRefs {
     }
 }
 
+/// How reference cells are read (DOC-F04). `Exact` is the original behaviour:
+/// the whole trimmed cell is one reference value. `Extract` scans the cell for
+/// the ID grammar in ADR 0011 and is opt-in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReferenceMode {
+    #[default]
+    Exact,
+    Extract,
+}
+
+/// Opt-in reference-cell parsing (DOC-F03/F04). Absent means the original
+/// exact-cell behaviour with no range expansion.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReferenceParsing {
+    #[serde(default)]
+    pub mode: ReferenceMode,
+    /// Expand finite `X-001〜X-005` / `X-001〜005` ranges (DOC-F03).
+    /// Default off; the one-range limit is fixed at 1,000 IDs.
+    #[serde(rename = "expandRanges", default)]
+    pub expand_ranges: bool,
+}
+
+/// Explicit prefix scope for ID references (DOC-F05). When present, a
+/// reference prefix must be listed in `include` or `exclude`; anything else is
+/// an unknown-prefix error. Never inferred from the definition registry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrefixScope {
+    #[serde(default)]
+    pub include: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
 /// ID definition/reference traceability (ADR 0010): values in `definitions`
 /// form the registry; every value in `references` must be registered. With
 /// `requireComplete`, every defined ID must also be referenced at least once.
-/// ID range notation is never expanded: a range-looking cell is treated as a
-/// literal ID, so it fails closed unless it is literally defined.
+/// Range notation is only expanded when `referenceParsing.expandRanges` is
+/// explicitly enabled; otherwise a range-looking cell is a literal ID and
+/// fails closed unless it is literally defined.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdTraceability {
@@ -384,6 +421,21 @@ pub struct IdTraceability {
     pub references: Vec<IdColumnRef>,
     #[serde(rename = "requireComplete", default)]
     pub require_complete: bool,
+    /// Opt-in extraction/range settings (DOC-F03/F04).
+    #[serde(rename = "referenceParsing", default)]
+    pub reference_parsing: Option<ReferenceParsing>,
+    /// Opt-in explicit prefix scope (DOC-F05).
+    #[serde(rename = "prefixScope", default)]
+    pub prefix_scope: Option<PrefixScope>,
+}
+
+/// The ID prefix grammar shared by the contract and the analyzer
+/// (ADR 0011): an ASCII letter followed by ASCII letters, digits or `_`.
+/// A project's concrete prefixes are never hard-coded here.
+pub fn is_valid_id_prefix(prefix: &str) -> bool {
+    let mut chars = prefix.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Infer a source format from the file extension. Returns `None` for
@@ -930,6 +982,37 @@ pub fn validate_contract(contract: &Contract) -> Result<(), ContractError> {
                     return Err(ContractError::Invalid(format!(
                         "idTraceability '{}' {role} references unknown markdownTable '{}'",
                         trace.id, col.table
+                    )));
+                }
+            }
+            if let Some(scope) = &trace.prefix_scope {
+                if scope.include.is_empty() {
+                    return Err(ContractError::Invalid(format!(
+                        "idTraceability '{}' prefixScope.include must not be empty",
+                        trace.id
+                    )));
+                }
+                for (role, prefixes) in [("include", &scope.include), ("exclude", &scope.exclude)] {
+                    let mut seen = std::collections::HashSet::new();
+                    for prefix in prefixes {
+                        if !is_valid_id_prefix(prefix) {
+                            return Err(ContractError::Invalid(format!(
+                                "idTraceability '{}' prefixScope.{role} has invalid prefix '{}' (expected [A-Za-z][A-Za-z0-9_]*)",
+                                trace.id, prefix
+                            )));
+                        }
+                        if !seen.insert(prefix.as_str()) {
+                            return Err(ContractError::Invalid(format!(
+                                "idTraceability '{}' prefixScope.{role} repeats prefix '{}'",
+                                trace.id, prefix
+                            )));
+                        }
+                    }
+                }
+                if let Some(dup) = scope.include.iter().find(|p| scope.exclude.contains(p)) {
+                    return Err(ContractError::Invalid(format!(
+                        "idTraceability '{}' prefixScope lists prefix '{}' in both include and exclude",
+                        trace.id, dup
                     )));
                 }
             }

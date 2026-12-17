@@ -78,6 +78,97 @@ fn rejects_duplicate_protected_paths() {
     assert!(err.contains("duplicate protected.paths"), "{err}");
 }
 
+fn trace_contract(trace_patch: serde_json::Value) -> documentation_contract::Contract {
+    let mut trace = serde_json::json!({
+        "id": "trace",
+        "definitions": { "table": "defs", "column": "ID" },
+        "references": [{ "table": "refs", "column": "ID" }]
+    });
+    for (k, v) in trace_patch.as_object().expect("object") {
+        trace[k] = v.clone();
+    }
+    serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1,
+        "documentTypes": [{"name": "guide", "paths": ["docs/*.md"]}],
+        "markdownTables": [
+            {"id": "defs", "documentType": "guide", "heading": "Defs"},
+            {"id": "refs", "documentType": "guide", "heading": "Refs"}
+        ],
+        "idTraceability": [trace]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn old_id_traceability_contract_loads_with_new_settings_absent() {
+    let contract = trace_contract(serde_json::json!({}));
+    validate_contract(&contract).unwrap();
+    assert!(contract.id_traceability[0].reference_parsing.is_none());
+    assert!(contract.id_traceability[0].prefix_scope.is_none());
+}
+
+#[test]
+fn accepts_opt_in_reference_parsing_and_scope() {
+    let contract = trace_contract(serde_json::json!({
+        "referenceParsing": { "mode": "extract", "expandRanges": true },
+        "prefixScope": { "include": ["X"], "exclude": ["Y"] }
+    }));
+    validate_contract(&contract).unwrap();
+}
+
+#[test]
+fn rejects_same_prefix_in_include_and_exclude() {
+    let contract = trace_contract(serde_json::json!({
+        "prefixScope": { "include": ["X"], "exclude": ["X"] }
+    }));
+    let err = validate_contract(&contract).unwrap_err().to_string();
+    assert!(err.contains("both include and exclude"), "{err}");
+}
+
+#[test]
+fn rejects_empty_or_invalid_or_duplicate_prefixes() {
+    for (scope, needle) in [
+        (
+            serde_json::json!({"include": [], "exclude": []}),
+            "must not be empty",
+        ),
+        (serde_json::json!({"include": ["X-"]}), "invalid prefix"),
+        (serde_json::json!({"include": ["1X"]}), "invalid prefix"),
+        (serde_json::json!({"include": ["X", "X"]}), "repeats prefix"),
+    ] {
+        let contract = trace_contract(serde_json::json!({ "prefixScope": scope }));
+        let err = validate_contract(&contract).unwrap_err().to_string();
+        assert!(err.contains(needle), "expected '{needle}', got: {err}");
+    }
+}
+
+#[test]
+fn rejects_unknown_reference_mode_and_fields() {
+    let bad_mode = serde_json::from_value::<documentation_contract::Contract>(serde_json::json!({
+        "schemaVersion": 1,
+        "documentTypes": [{"name": "guide", "paths": ["docs/*.md"]}],
+        "idTraceability": [{
+            "id": "t",
+            "definitions": {"table": "x", "column": "ID"},
+            "references": [{"table": "x", "column": "ID"}],
+            "referenceParsing": {"mode": "guess"}
+        }]
+    }));
+    assert!(bad_mode.is_err());
+    let unknown_field =
+        serde_json::from_value::<documentation_contract::Contract>(serde_json::json!({
+            "schemaVersion": 1,
+            "documentTypes": [{"name": "guide", "paths": ["docs/*.md"]}],
+            "idTraceability": [{
+                "id": "t",
+                "definitions": {"table": "x", "column": "ID"},
+                "references": [{"table": "x", "column": "ID"}],
+                "referenceParsing": {"unknown": true}
+            }]
+        }));
+    assert!(unknown_field.is_err());
+}
+
 #[test]
 fn schema_document_type_properties_match_serde_fields() {
     let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -141,6 +232,53 @@ fn schema_document_type_properties_match_serde_fields() {
         assert!(
             serde_keys.contains(key),
             "schema documentTypes property '{key}' has no matching serde field in DocumentType: {serde_keys:?}"
+        );
+    }
+}
+
+#[test]
+fn schema_id_traceability_properties_match_serde_fields() {
+    let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/documentation.contract.schema.json");
+    let text = std::fs::read_to_string(&schema_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", schema_path.display()));
+    let schema: Value = serde_json::from_str(&text).expect("schema must be valid JSON");
+    let schema_keys: Vec<&str> = schema
+        .pointer("/properties/idTraceability/items/properties")
+        .expect("schema must define idTraceability item properties")
+        .as_object()
+        .expect("properties object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+
+    let trace: documentation_contract::IdTraceability = serde_json::from_value(serde_json::json!({
+        "id": "trace",
+        "definitions": { "table": "defs", "column": "ID" },
+        "references": [{ "table": "refs", "column": "ID" }],
+        "requireComplete": true,
+        "referenceParsing": { "mode": "extract", "expandRanges": true },
+        "prefixScope": { "include": ["X"], "exclude": ["Y"] }
+    }))
+    .unwrap();
+    let serialized = serde_json::to_value(&trace).expect("IdTraceability serializes");
+    let serde_keys: Vec<&str> = serialized
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+
+    for key in &schema_keys {
+        assert!(
+            serde_keys.contains(key),
+            "schema idTraceability property '{key}' has no matching serde field: {serde_keys:?}"
+        );
+    }
+    for key in &serde_keys {
+        assert!(
+            schema_keys.contains(key),
+            "serde field '{key}' is missing from the idTraceability schema: {schema_keys:?}"
         );
     }
 }

@@ -4,7 +4,7 @@ status: proposed
 date: 2026-12-17
 ---
 
-# 0011 Multi-Table ID Registry and Document-Scoped Selection
+# 0011 Multi-Table ID Registry, Reference Parsing and Prefix Scope
 
 ## Context
 
@@ -13,6 +13,12 @@ table: business IDs live in five tables, open questions in eight, and the same
 heading (`## Requirements`) appears in several documents. The single-table
 `idTraceability.definitions` and heading-only selection therefore could not be
 applied without producing false undefined references or ambiguous selections.
+
+A second gap was reference syntax. A cell such as `X-001〜003, X-005` is
+ordinary in real traceability tables, but treating it as one literal ID makes
+every such row fail, while expanding it naively risks accepting a partially
+valid range. Prefixes also need an explicit scope: inferring scope from the
+definition registry would hide unknown prefixes instead of diagnosing them.
 
 ## Decision
 
@@ -33,7 +39,40 @@ Backward-compatible, OPTIONAL extensions; `schemaVersion` stays `1`.
    repository-relative path (DOC-F06). It reuses the already-read document set:
    no new file access, no symlink following, no glob. Absent means the previous
    heading-only behaviour. Selection failure stays DOC304.
-4. The new fields are protected by the existing DOC202 exact-equality policy
+4. `idTraceability.referenceParsing` is opt-in (DOC-F03/F04):
+   `mode` is `exact` (default) or `extract`, and `expandRanges` is `false` by
+   default. Absent means the original exact-cell behaviour.
+5. The reference grammar is fixed, not a DSL:
+   an ID is `<prefix>-<digits>` with prefix `[A-Za-z][A-Za-z0-9_]*`; the digit
+   width (including leading zeros) is significant. A range is
+   `<ID>〜<ID>` (full form) or `<ID>〜<digits>` (abbreviated end prefix), with
+   `〜` (U+301C) as the only separator and both ends inclusive. Full form
+   requires equal prefixes; both forms require equal digit widths. Reverse
+   ranges, missing/non-numeric ends, prefix mismatch, width mismatch and more
+   than one separator are rejected. No project prefix is hard-coded.
+6. One range expands to at most 1,000 IDs (1,000 allowed, 1,001 rejected).
+   The count is computed with checked integer arithmetic before generation, so
+   huge integers are rejected rather than wrapped, and a rejected range is
+   never partially expanded. A cumulative cap of 100,000 expanded IDs per
+   `idTraceability` rule is added: a document is capped at 2 MiB but a range
+   encodes 1,000 IDs in a few bytes, so the existing input limits cannot bound
+   total expansion work. 100,000 IDs is 100 full ranges and stays a few
+   megabytes of strings. Exceeding it is a DOC305, not a warning.
+7. Extraction scans only maximal runs of ID characters; spaces, commas,
+   slashes, Japanese particles and other punctuation are boundaries. A token
+   is a candidate when it is ID-shaped, starts with a declared prefix, or has a
+   digit after `-`; malformed candidates are reported, never silently dropped
+   next to a valid ID. Range syntax is recognised before single IDs so an end
+   ID is never mistaken for an independent reference. A non-empty cell that
+   produces no reference at all is a DOC305; an empty cell stays skipped.
+8. `idTraceability.prefixScope` optionally declares `include` and `exclude`
+   prefix lists (DOC-F05). When present, every reference prefix must be in one
+   of them: `include` is registry-checked, `exclude` is not validated by this
+   rule (and is not reported as verified), anything else is an unknown-prefix
+   DOC305. `include` must be non-empty; a prefix in both lists, a duplicate or
+   an invalid prefix is a load error. Scope never removes definitions from the
+   `requireComplete` required set and is never inferred from the registry.
+9. The new fields are protected by the existing DOC202 exact-equality policy
    (`flag_removed_or_changed`): removal or any edit of a trusted rule flags,
    additions stay silent. No regex/glob inclusion solver is added (DOC-F07).
 
@@ -47,20 +86,28 @@ Backward-compatible, OPTIONAL extensions; `schemaVersion` stays `1`.
 - Document selection by glob or by content hash: deferred. A literal path is
   the smallest form that removes the observed ambiguity without a new matching
   language.
-- Expanding ID ranges inside the registry: deferred to a separate finite
-  grammar (DOC-F03) so no natural-language guess is introduced.
+- A configurable ID grammar or regex DSL: rejected. The structural grammar
+  above covers the observed IDs without a second language to validate.
+- Inferring prefix scope from the definition registry: rejected. It would
+  silently ignore unknown prefixes, which is exactly the failure the explicit
+  scope exists to surface.
+- Treating the excluded prefix as verified elsewhere: rejected. This rule makes
+  no claim about another registry.
 
-## Not decided here
+## Trust boundary
 
-Range expansion, multi-ID extraction from one cell, and prefix scoping
-(DOC-F03/F04/F05) are a separate cohesive design and are not implemented by
-this ADR. Until then, a range-looking cell remains a literal ID and fails
-closed unless literally defined.
+The contract is trusted input only through the existing base-revision
+verification: a candidate contract is compared with the trusted one and any
+change to these settings is DOC202. Cell contents are untrusted document data;
+the parser is total (bounded work, checked arithmetic) and never panics on
+them. No network, LLM or natural-language understanding is involved.
 
 ## Consequences
 
 - Old contracts load and behave exactly as before; existing tests are kept.
 - A registry split across tables is one check with one completeness notion.
 - Ambiguity from repeated headings is resolvable without new parsing paths.
+- Range and multi-ID syntax is either expanded completely and checked against
+  the registry, or reported; never partially accepted.
 - Unsupported reference syntax is still reported rather than silently
   expanded.

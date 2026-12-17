@@ -9,6 +9,7 @@ pub mod discovery;
 pub mod evasion;
 pub mod freshness;
 pub mod git;
+pub mod ids;
 pub mod markdown;
 pub mod overdoc;
 pub mod rules;
