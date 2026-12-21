@@ -2608,4 +2608,76 @@ mod tests {
         check_against_trusted(Path::new("."), &trusted, &trusted, &[], &mut diags);
         assert!(diags.is_empty(), "identical must be silent, got {diags:?}");
     }
+
+    #[test]
+    fn state_rank_compare_and_date_columns_are_doc202_protected() {
+        let table = |rank: serde_json::Value, planned: serde_json::Value| {
+            json!({
+                "id": "reqs", "documentType": "req", "heading": "Requirements",
+                "keyColumn": "ID",
+                "plannedColumn": planned,
+                "actualColumn": planned,
+                "columns": { "Status": { "stateRank": rank } }
+            })
+        };
+        let comparison = |mode: &str| {
+            json!([{
+                "id": "status",
+                "canonical": { "table": "reqs" },
+                "transcription": { "table": "reqs" },
+                "columns": { "Status": "Status" },
+                "compare": { "Status": mode }
+            }])
+        };
+        let trusted = table_contract(
+            json!([table(json!(["A", "B"]), json!("Planned"))]),
+            json!([]),
+            comparison("at-least"),
+        );
+        let candidates = vec![
+            (
+                "stateRank removed",
+                table_contract(
+                    json!([table(json!(null), json!("Planned"))]),
+                    json!([]),
+                    comparison("at-least"),
+                ),
+            ),
+            (
+                "stateRank reordered",
+                table_contract(
+                    json!([table(json!(["B", "A"]), json!("Planned"))]),
+                    json!([]),
+                    comparison("at-least"),
+                ),
+            ),
+            (
+                "compare weakened to exact",
+                table_contract(
+                    json!([table(json!(["A", "B"]), json!("Planned"))]),
+                    json!([]),
+                    comparison("exact"),
+                ),
+            ),
+            (
+                "planned column changed",
+                table_contract(
+                    json!([table(json!(["A", "B"]), json!("Other"))]),
+                    json!([]),
+                    comparison("at-least"),
+                ),
+            ),
+        ];
+        for (label, candidate) in candidates {
+            let mut diags = Vec::new();
+            check_against_trusted(Path::new("."), &trusted, &candidate, &[], &mut diags);
+            assert!(
+                !doc202s(&diags).is_empty(),
+                "{label}: must be DOC202, got {diags:?}"
+            );
+        }
+        let mut diags = Vec::new();
+        check_against_trusted(Path::new("."), &trusted, &trusted, &[], &mut diags);
+        assert!(diags.is_empty(), "identical must be silent, got {diags:?}");
+    }
 }

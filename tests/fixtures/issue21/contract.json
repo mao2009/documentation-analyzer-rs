@@ -1,0 +1,236 @@
+{
+  "schemaVersion": 1,
+  "documentTypes": [
+    { "name": "cr90", "paths": ["cr90/**/*.md"], "allowEmptySections": true },
+    { "name": "cr96", "paths": ["cr96/**/*.md"], "allowEmptySections": true },
+    { "name": "cr100", "paths": ["cr100/**/*.md"], "allowEmptySections": true },
+    { "name": "cr113", "paths": ["cr113/**/*.md"], "allowEmptySections": true },
+    { "name": "cr114", "paths": ["cr114/**/*.md"], "allowEmptySections": true },
+    {
+      "name": "opendumper-cr90",
+      "paths": ["real/cr90/**/*.md"],
+      "allowEmptySections": true,
+      "bannedPlaceholders": []
+    },
+    {
+      "name": "opendumper-cr96",
+      "paths": ["real/cr96/**/*.md"],
+      "allowEmptySections": true,
+      "bannedPlaceholders": []
+    },
+    {
+      "name": "opendumper-cr113",
+      "paths": ["real/cr113/**/*.md"],
+      "allowEmptySections": true,
+      "bannedPlaceholders": [
+        "公開予定",
+        "pending Owner publication approval",
+        "pending the Owner's individual approval",
+        "Owner 承認後",
+        "リリース候補"
+      ]
+    }
+  ],
+  "markdownTables": [
+    {
+      "id": "cr90-canonical",
+      "documentType": "cr90",
+      "document": "cr90/canonical/status.md",
+      "heading": "Verification Status",
+      "keyColumn": "ID",
+      "columns": {
+        "State": { "stateRank": ["DRAFT", "READ_COMPLETE", "VERIFIED"], "required": true }
+      }
+    },
+    {
+      "id": "cr90-before",
+      "documentType": "cr90",
+      "document": "cr90/before/distributed.md",
+      "heading": "Verification Status",
+      "keyColumn": "ID",
+      "columns": {
+        "State": { "stateRank": ["DRAFT", "READ_COMPLETE", "VERIFIED"], "required": true }
+      }
+    },
+    {
+      "id": "cr90-after",
+      "documentType": "cr90",
+      "document": "cr90/after/distributed.md",
+      "heading": "Verification Status",
+      "keyColumn": "ID",
+      "columns": {
+        "State": { "stateRank": ["DRAFT", "READ_COMPLETE", "VERIFIED"], "required": true }
+      }
+    },
+    {
+      "id": "cr100-canonical",
+      "documentType": "cr100",
+      "document": "cr100/canonical/features.md",
+      "heading": "Feature States",
+      "keyColumn": "Feature",
+      "columns": {
+        "State": {
+          "stateRank": ["NOT_IMPLEMENTED", "NOT_VERIFIED", "IMPLEMENTED"],
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "cr100-before",
+      "documentType": "cr100",
+      "document": "cr100/before/distributed.md",
+      "heading": "Feature States",
+      "keyColumn": "Feature",
+      "columns": {
+        "State": {
+          "stateRank": ["NOT_IMPLEMENTED", "NOT_VERIFIED", "IMPLEMENTED"],
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "cr100-after",
+      "documentType": "cr100",
+      "document": "cr100/after/distributed.md",
+      "heading": "Feature States",
+      "keyColumn": "Feature",
+      "columns": {
+        "State": {
+          "stateRank": ["NOT_IMPLEMENTED", "NOT_VERIFIED", "IMPLEMENTED"],
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "cr113-canonical",
+      "documentType": "cr113",
+      "document": "cr113/canonical/release.md",
+      "heading": "Release State",
+      "keyColumn": "Version",
+      "columns": {
+        "State": {
+          "stateRank": ["DRAFT", "APPROVAL_PENDING", "PUBLISHED"],
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "cr113-before",
+      "documentType": "cr113",
+      "document": "cr113/before/readme.md",
+      "heading": "Release State",
+      "keyColumn": "Version",
+      "columns": {
+        "State": {
+          "stateRank": ["DRAFT", "APPROVAL_PENDING", "PUBLISHED"],
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "cr113-after",
+      "documentType": "cr113",
+      "document": "cr113/after/readme.md",
+      "heading": "Release State",
+      "keyColumn": "Version",
+      "columns": {
+        "State": {
+          "stateRank": ["DRAFT", "APPROVAL_PENDING", "PUBLISHED"],
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "cr114-before",
+      "documentType": "cr114",
+      "document": "cr114/before/milestones.md",
+      "heading": "Milestones",
+      "keyColumn": "Milestone",
+      "plannedColumn": "Planned",
+      "actualColumn": "Actual"
+    },
+    {
+      "id": "cr114-after",
+      "documentType": "cr114",
+      "document": "cr114/after/milestones.md",
+      "heading": "Milestones",
+      "keyColumn": "Milestone",
+      "plannedColumn": "Planned",
+      "actualColumn": "Actual"
+    }
+  ],
+  "tableComparisons": [
+    {
+      "id": "cr90-at-least-before",
+      "canonical": { "table": "cr90-canonical" },
+      "transcription": { "table": "cr90-before" },
+      "columns": { "State": "State" },
+      "compare": { "State": "at-least" },
+      "requireValue": true
+    },
+    {
+      "id": "cr90-at-least-after",
+      "canonical": { "table": "cr90-canonical" },
+      "transcription": { "table": "cr90-after" },
+      "columns": { "State": "State" },
+      "compare": { "State": "at-least" },
+      "requireValue": true
+    },
+    {
+      "id": "cr100-exact-before",
+      "canonical": { "table": "cr100-canonical" },
+      "transcription": { "table": "cr100-before" },
+      "columns": { "State": "State" },
+      "requireValue": true
+    },
+    {
+      "id": "cr100-exact-after",
+      "canonical": { "table": "cr100-canonical" },
+      "transcription": { "table": "cr100-after" },
+      "columns": { "State": "State" },
+      "requireValue": true
+    },
+    {
+      "id": "cr113-at-least-before",
+      "canonical": { "table": "cr113-canonical" },
+      "transcription": { "table": "cr113-before" },
+      "columns": { "State": "State" },
+      "compare": { "State": "at-least" },
+      "requireValue": true
+    },
+    {
+      "id": "cr113-at-least-after",
+      "canonical": { "table": "cr113-canonical" },
+      "transcription": { "table": "cr113-after" },
+      "columns": { "State": "State" },
+      "compare": { "State": "at-least" },
+      "requireValue": true
+    }
+  ],
+  "valueAssertions": [
+    {
+      "id": "cr96-poc-date",
+      "source": { "file": "cr96/source.json", "pointer": "/poc/date" },
+      "claim": {
+        "documentType": "cr96",
+        "pattern": "実施日: ([0-9]{4}-[0-9]{2}-[0-9]{2})"
+      }
+    },
+    {
+      "id": "opendumper-cr90-acceptance",
+      "source": { "file": "real/cr90/source.json", "pointer": "/f4/acceptance" },
+      "claim": {
+        "documentType": "opendumper-cr90",
+        "pattern": "(Basic real-media acceptance|Real-media acceptance)"
+      }
+    },
+    {
+      "id": "opendumper-cr96-poc-date",
+      "source": { "file": "real/cr96/source.json", "pointer": "/poc/date" },
+      "claim": {
+        "documentType": "opendumper-cr96",
+        "pattern": "実施日: ([^\\n]*\\S)"
+      }
+    }
+  ]
+}

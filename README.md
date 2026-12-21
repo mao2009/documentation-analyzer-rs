@@ -141,11 +141,25 @@ Stable IDs, deterministic order (rule, path, line). Marks: ✅ enforced, 🔶 pl
 | DOC205 | ✅ | Unapproved exception (trusted-contract diff; replacement counts, not just growth) |
 | DOC206 | ✅ error | Protected path modified without trusted-contract verification |
 | DOC301 | 🔶 partial | Link/anchor integrity enforced; required-reference relations planned |
-| DOC302 | ✅ | Value mismatch between doc claim and structured source (`valueAssertions`) or canonical/transcription table values (`tableComparisons`) |
+| DOC302 | ✅ | Value mismatch between doc claim and structured source (`valueAssertions`) or canonical/transcription table values (`tableComparisons`); with `compare: at-least`, a transcription state weaker than the canonical state |
 | DOC303 | ✅ enforced-when-enabled | Orphan document unreachable from `freshness.orphanDocuments` entry points |
-| DOC304 | ✅ | Markdown table violation: missing/ambiguous target, duplicate/missing column, empty required cell, duplicate key, pattern/enum mismatch (`markdownTables`) |
+| DOC304 | ✅ | Markdown table violation: missing/ambiguous target, duplicate/missing column, empty required cell, duplicate key, pattern/enum mismatch, unranked `stateRank` state, actual date before planned date (`markdownTables`) |
 | DOC305 | ✅ | ID traceability violation: empty/duplicate definition, undefined reference, missing required reference (`idTraceability`) |
 | DOC401 | ✅ | Over-documentation / size guard |
+
+## Ordered states and planned/actual dates
+
+A table column can declare an ordered vocabulary with
+`columns.<name>.stateRank` (weakest first, strongest last). A comparison can
+then use `compare: { "<canonical column>": "at-least" }` so a transcription
+state must be at least as strong as the canonical state: `READ_COMPLETE` never
+satisfies a `VERIFIED` claim, while `VERIFIED` satisfies a `READ_COMPLETE`
+claim. Both sides of an `at-least` mapping must use the identical rank list;
+ranks are positions, so a different vocabulary is rejected rather than
+compared. The default stays `exact`. A table can also declare
+`plannedColumn`/`actualColumn` (ISO `YYYY-MM-DD`); when both cells parse, the
+actual date must not precede the planned date. Non-ISO values are skipped, not
+guessed. See ADR 0012.
 
 ## AI agent workflow
 
