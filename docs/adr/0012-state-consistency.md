@@ -79,7 +79,10 @@ than faked with a passing fixture.
 ### Fixture provenance
 
 The trial contract under `tests/fixtures/issue21/` keeps the analyzer free of
-project vocabulary. Cases the evidence report marks CONFIRMED with a fixing
+project vocabulary. The document corpus itself lives in `cases.json` (a
+non-Markdown data file) and is materialized into a temporary tree by
+`crates/documentation-analyzer/tests/issue21.rs`, so fixture documents do not
+consume the DOC401 added-document budget. Cases the evidence report marks CONFIRMED with a fixing
 commit use REAL OpenDumper excerpts (read-only `git show`; repository
 `https://github.com/mao2009/OpenDumper`, base `8da5d39`) with an inline
 provenance comment per excerpt; others stay synthetic or documented.

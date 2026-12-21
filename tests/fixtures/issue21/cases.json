@@ -1,0 +1,93 @@
+{
+  "schemaVersion": 1,
+  "documents": [
+    {
+      "path": "cr100/after/distributed.md",
+      "content": "# Feature states (after)\n\n## Feature States\n\n| Feature | State |\n|---|---|\n| SCSI replay | NOT_IMPLEMENTED |\n"
+    },
+    {
+      "path": "cr100/before/distributed.md",
+      "content": "# Feature states (before)\n\n## Feature States\n\n| Feature | State |\n|---|---|\n| SCSI replay | NOT_VERIFIED |\n"
+    },
+    {
+      "path": "cr100/canonical/features.md",
+      "content": "# Canonical feature states\n\n## Feature States\n\n| Feature | State |\n|---|---|\n| SCSI replay | NOT_IMPLEMENTED |\n"
+    },
+    {
+      "path": "cr113/after/readme.md",
+      "content": "# Distributed README (after)\n\n## Release State\n\n| Version | State |\n|---|---|\n| v0.1.0 | PUBLISHED |\n"
+    },
+    {
+      "path": "cr113/before/readme.md",
+      "content": "# Distributed README (before)\n\n## Release State\n\n| Version | State |\n|---|---|\n| v0.1.0 | APPROVAL_PENDING |\n"
+    },
+    {
+      "path": "cr113/canonical/release.md",
+      "content": "# Canonical release state\n\n## Release State\n\n| Version | State |\n|---|---|\n| v0.1.0 | PUBLISHED |\n"
+    },
+    {
+      "path": "cr114/after/milestones.md",
+      "content": "# Milestones (after)\n\n## Milestones\n\n| Milestone | Planned | Actual |\n|---|---|---|\n| v0.1.0 | 2026-12-21 | 2026-12-21 |\n| follow-up | 未定 | 2026-12-22 |\n"
+    },
+    {
+      "path": "cr114/before/milestones.md",
+      "content": "# Milestones (before)\n\n## Milestones\n\n| Milestone | Planned | Actual |\n|---|---|---|\n| v0.1.0 | 2026-12-21 | 2026-12-20 |\n"
+    },
+    {
+      "path": "cr90/after/distributed.md",
+      "content": "# Distributed status (after)\n\n## Verification Status\n\n| ID | State |\n|---|---|\n| F4 | VERIFIED |\n| F5 | VERIFIED |\n"
+    },
+    {
+      "path": "cr90/before/distributed.md",
+      "content": "# Distributed status (before)\n\n## Verification Status\n\n| ID | State |\n|---|---|\n| F4 | READ_COMPLETE |\n| F5 | VERIFIED |\n"
+    },
+    {
+      "path": "cr90/canonical/status.md",
+      "content": "# Canonical status\n\n## Verification Status\n\n| ID | State |\n|---|---|\n| F4 | VERIFIED |\n| F5 | READ_COMPLETE |\n"
+    },
+    {
+      "path": "cr96/source.json",
+      "content": "{ \"poc\": { \"date\": \"2026-12-20\" } }\n"
+    },
+    {
+      "path": "cr96/after/poc.md",
+      "content": "# PoC results (after)\n\n- 実施日: 2026-12-20\n"
+    },
+    {
+      "path": "cr96/before/poc.md",
+      "content": "# PoC results (before)\n\n- 実施日: 2026-12-19\n"
+    },
+    {
+      "path": "real/cr113/after/distributed.md",
+      "content": "<!-- provenance: repo=https://github.com/mao2009/OpenDumper sha=e186416/6c8b972 (PR #48 fix) -->\n\n# OpenDumper distributed-document excerpts (after PR #48)\n\n## CHANGELOG.md\n\n## [0.1.0] - 2026-12-21\n\nFirst MVP release.\n\n## README.md\n\n**OpenDumper v0.1.0 MVP — Linux CLI for optical disc dumping via cdrdao.**\n\n## docs/release-notes-v0.1.0.md\n\n# OpenDumper v0.1.0\n\nOpenDumper v0.1.0 is the first MVP release: a Linux CLI that preserves optical\ndiscs through cdrdao and writes either TOC/BIN or validated CUE/BIN artifacts.\n\n## docs/mvp.md\n\n- バージョン: `0.1.0` (2026-12-21 JST)\n\n| 項目 | 現状 | 初回リリース案 |\n| --- | --- | --- |\n| バージョン | `0.1.0` | v0.1.0 (2026-12-21 JST) |\n"
+    },
+    {
+      "path": "real/cr113/before/distributed.md",
+      "content": "<!-- provenance: repo=https://github.com/mao2009/OpenDumper sha=e186416^ (before PR #48) -->\n\n# OpenDumper distributed-document excerpts (before PR #48)\n\n## CHANGELOG.md\n\n## [0.1.0] - 2026-12-21 (JST, 公開予定)\n\nFirst MVP release. Planned publication date: 2026-12-21 (JST). Publication is\npending the Owner's individual approval; this entry does not mean the release\nis already public.\n\n## README.md\n\n**v0.1.0 MVP (release scheduled 2026-12-21 JST, pending Owner publication approval): Linux CLI for optical disc dumping via cdrdao.**\n\n## docs/release-notes-v0.1.0.md\n\n> 状態: v0.1.0 リリース候補。公開予定日: **2026-12-21 (JST)**。公開は Owner の個別承認後。\n\n## docs/mvp.md\n\n- 状態: v0.1.0 MVP (バージョン `0.1.0`、公開予定日 2026-12-21 JST、公開は Owner 承認後)\n\n| 項目 | 現状 | 初回リリース案 |\n| --- | --- | --- |\n| バージョン | `0.1.0` | v0.1.0 候補。Owner 承認後 |\n"
+    },
+    {
+      "path": "real/cr90/source.json",
+      "content": "{ \"f4\": { \"acceptance\": \"Basic real-media acceptance\" } }\n"
+    },
+    {
+      "path": "real/cr90/after/changelog.md",
+      "content": "<!-- provenance: repo=https://github.com/mao2009/OpenDumper path=CHANGELOG.md sha=0fa16cb (PR #44 fix) -->\n\n# OpenDumper CHANGELOG.md (excerpt)\n\n- Basic real-media acceptance (not full F4 completion): PC Engine CD-ROM²\n  (Mixed Mode, 5 tracks) and PlayStation (SLPS-01294, single MODE2 data track)\n  were dumped to CUE/BIN and identified by OpenDumper; the Owner confirmed\n  basic emulator boot/control and playback in Geargrafx / DuckStation.\n  Confirmed by OpenDumper checks: DATA tracks compared byte for byte, the PCE\n  CD-DA conversion was reversible, and an external libcdio read matched\n  36,642,984 audio samples with 0 differences. Not verified: whether the PCE\n  BGM source is CD-DA, quantitative playback comparison, PS1 CD-DA mixed media\n  and write compatibility.\n"
+    },
+    {
+      "path": "real/cr90/before/changelog.md",
+      "content": "<!-- provenance: repo=https://github.com/mao2009/OpenDumper path=CHANGELOG.md sha=0fa16cb^ (before PR #44) -->\n\n# OpenDumper CHANGELOG.md (excerpt)\n\n- Real-media acceptance: PC Engine CD-ROM² (Mixed Mode, 5 tracks, CD-DA) and\n  PlayStation (SLPS-01294, single MODE2 data track) were dumped to CUE/BIN and\n  identified by OpenDumper; the Owner confirmed boot/playback in Geargrafx /\n  DuckStation. Data tracks\n  were compared byte for byte, the CD-DA conversion was reversible, and an\n  external libcdio read matched 36,642,984 audio samples with 0 differences.\n"
+    },
+    {
+      "path": "real/cr96/source.json",
+      "content": "{ \"poc\": { \"date\": \"2026-12-19〜20（2026-12-20 の実媒体受入を追記）\" } }\n"
+    },
+    {
+      "path": "real/cr96/after/poc-results.md",
+      "content": "<!-- provenance: repo=https://github.com/mao2009/OpenDumper path=docs/research/poc-results.md sha=0fa16cb (PR #44 fix) -->\n\n# OpenDumper docs/research/poc-results.md (excerpt)\n\n- 実施日: 2026-12-19〜20（2026-12-20 の実媒体受入を追記）\n"
+    },
+    {
+      "path": "real/cr96/before/poc-results.md",
+      "content": "<!-- provenance: repo=https://github.com/mao2009/OpenDumper path=docs/research/poc-results.md sha=0fa16cb^ (before PR #44) -->\n\n# OpenDumper docs/research/poc-results.md (excerpt)\n\n- 実施日: 2026-12-19\n"
+    }
+  ]
+}

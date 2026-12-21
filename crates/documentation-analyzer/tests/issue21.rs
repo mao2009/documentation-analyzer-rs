@@ -1,7 +1,9 @@
 //! Issue #21 fixtures: cross-document verification/publication state
-//! consistency. Each case has a failing `before/` tree and a passing
-//! `after/` tree analyzed under one contract; a diagnostic on an `after`
-//! path is a regression, not an acceptable warning.
+//! consistency. The corpus lives in `cases.json` (one non-Markdown data file)
+//! so adding many fixture documents does not trip the DOC401 added-document
+//! budget. Each case has a failing `before/` tree and a passing `after/` tree
+//! analyzed under one contract; a diagnostic on an `after` path is a
+//! regression, not an acceptable warning.
 
 use std::path::{Path, PathBuf};
 
@@ -20,12 +22,40 @@ fn fixture_root() -> PathBuf {
         .join("tests/fixtures/issue21")
 }
 
+/// Materialize the committed corpus into a temporary tree: the trial contract
+/// plus every document (Markdown, source JSON) at its original relative path.
+fn materialize(root: &Path) -> tempfile::TempDir {
+    let corpus_text = std::fs::read_to_string(root.join("cases.json")).expect("cases.json");
+    let corpus: serde_json::Value =
+        serde_json::from_str(&corpus_text).expect("cases.json must be valid JSON");
+    let tree = tempfile::tempdir().expect("temporary fixture tree");
+    std::fs::copy(
+        root.join("contract.json"),
+        tree.path().join("contract.json"),
+    )
+    .expect("copy trial contract");
+    let documents = corpus["documents"]
+        .as_array()
+        .expect("cases.json documents array");
+    assert!(!documents.is_empty(), "fixture corpus must not be empty");
+    for document in documents {
+        let rel = document["path"].as_str().expect("document path");
+        let content = document["content"].as_str().expect("document content");
+        let path = tree.path().join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create fixture directory");
+        }
+        std::fs::write(&path, content).expect("write fixture document");
+    }
+    tree
+}
+
 #[test]
 fn state_consistency_cases_fail_before_and_pass_after() {
-    let root = fixture_root();
-    let contract = documentation_contract::load_contract(&root.join("contract.json"))
+    let tree = materialize(&fixture_root());
+    let contract = documentation_contract::load_contract(&tree.path().join("contract.json"))
         .expect("fixture contract");
-    let result = analyze(&root, &contract, &AnalyzeOptions::default()).expect("analysis");
+    let result = analyze(tree.path(), &contract, &AnalyzeOptions::default()).expect("analysis");
 
     let expected = [
         ("cr90/before/distributed.md", "DOC302"),
