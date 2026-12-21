@@ -33,6 +33,9 @@ fn state_consistency_cases_fail_before_and_pass_after() {
         ("cr100/before/distributed.md", "DOC302"),
         ("cr113/before/readme.md", "DOC302"),
         ("cr114/before/milestones.md", "DOC304"),
+        ("real/cr90/before/changelog.md", "DOC302"),
+        ("real/cr96/before/poc-results.md", "DOC302"),
+        ("real/cr113/before/distributed.md", "DOC011"),
     ];
     for (path, id) in expected {
         assert!(

@@ -5,7 +5,31 @@
     { "name": "cr96", "paths": ["cr96/**/*.md"], "allowEmptySections": true },
     { "name": "cr100", "paths": ["cr100/**/*.md"], "allowEmptySections": true },
     { "name": "cr113", "paths": ["cr113/**/*.md"], "allowEmptySections": true },
-    { "name": "cr114", "paths": ["cr114/**/*.md"], "allowEmptySections": true }
+    { "name": "cr114", "paths": ["cr114/**/*.md"], "allowEmptySections": true },
+    {
+      "name": "opendumper-cr90",
+      "paths": ["real/cr90/**/*.md"],
+      "allowEmptySections": true,
+      "bannedPlaceholders": []
+    },
+    {
+      "name": "opendumper-cr96",
+      "paths": ["real/cr96/**/*.md"],
+      "allowEmptySections": true,
+      "bannedPlaceholders": []
+    },
+    {
+      "name": "opendumper-cr113",
+      "paths": ["real/cr113/**/*.md"],
+      "allowEmptySections": true,
+      "bannedPlaceholders": [
+        "公開予定",
+        "pending Owner publication approval",
+        "pending the Owner's individual approval",
+        "Owner 承認後",
+        "リリース候補"
+      ]
+    }
   ],
   "markdownTables": [
     {
@@ -190,6 +214,22 @@
       "claim": {
         "documentType": "cr96",
         "pattern": "実施日: ([0-9]{4}-[0-9]{2}-[0-9]{2})"
+      }
+    },
+    {
+      "id": "opendumper-cr90-acceptance",
+      "source": { "file": "real/cr90/source.json", "pointer": "/f4/acceptance" },
+      "claim": {
+        "documentType": "opendumper-cr90",
+        "pattern": "(Basic real-media acceptance|Real-media acceptance)"
+      }
+    },
+    {
+      "id": "opendumper-cr96-poc-date",
+      "source": { "file": "real/cr96/source.json", "pointer": "/poc/date" },
+      "claim": {
+        "documentType": "opendumper-cr96",
+        "pattern": "実施日: ([^\\n]*\\S)"
       }
     }
   ]

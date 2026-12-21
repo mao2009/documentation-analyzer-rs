@@ -76,6 +76,30 @@ release document elsewhere is final" needs cross-document state inference that
 a deterministic analyzer cannot make. It is recorded as a FOLLOW_UP rather
 than faked with a passing fixture.
 
+### Fixture provenance
+
+The trial contract under `tests/fixtures/issue21/` keeps the analyzer free of
+project vocabulary. Cases the evidence report marks CONFIRMED with a fixing
+commit use REAL OpenDumper excerpts (read-only `git show`; repository
+`https://github.com/mao2009/OpenDumper`, base `8da5d39`) with an inline
+provenance comment per excerpt; others stay synthetic or documented.
+
+| CR | Evidence status | Fixture | Provenance |
+|---|---|---|---|
+| CR-90 | CONFIRMED, fixed `0fa16cb` (PR #44) | `real/cr90` (real) + `cr90` (synthetic table) | `CHANGELOG.md` at `0fa16cb^` / `0fa16cb` |
+| CR-96 | CONFIRMED, fixed `0fa16cb` (PR #44) | `real/cr96` (real) | `docs/research/poc-results.md` at `0fa16cb^` / `0fa16cb` |
+| CR-99 | NOT_REPRODUCED as an ID | none | prose duplication is not deterministic (#9) |
+| CR-100 | NOT_REPRODUCED as an ID | `cr100` (synthetic) | no fixing commit; the analyzer detects a label mismatch only |
+| CR-113 | CONFIRMED, fixed `e186416`/`6c8b972` (PR #48) | `real/cr113` (real) | `CHANGELOG.md`, `README.md`, `docs/release-notes-v0.1.0.md`, `docs/mvp.md` |
+| CR-114/117 | NOT_REPRODUCED as IDs | `cr114` (synthetic) | the date ambiguity is CONFIRMED but no fixing commit or ID exists |
+| CR-116 | NOT_REPRODUCED as an ID | none | stale heading needs cross-document state inference |
+
+The real excerpts are detected by configured rules, not by semantic
+understanding: `valueAssertions` for CR-90/CR-96 and a trial
+`bannedPlaceholders` list for the publication-pending wording in CR-113. If a
+real excerpt cannot be detected deterministically it stays documented rather
+than being forced into a passing rule.
+
 ## Alternatives
 
 - **A dedicated `stateConsistency` rule family.** Rejected: it duplicates the
