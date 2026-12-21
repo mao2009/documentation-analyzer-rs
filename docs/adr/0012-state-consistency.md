@@ -44,12 +44,16 @@ ID and `schemaVersion` stays `1`.
    can never satisfy a stronger claim, while an equal or stronger one can.
    An unranked state is a DOC302, never a silent pass. `at-least` is only
    valid when both the canonical and the transcription column declare
-   `stateRank`; a `compare` entry for an unmapped column is a load error.
+   `stateRank`, and both lists must be identical (same states, same order):
+   ranks are positions, so two different vocabularies could compare unrelated
+   positions and produce a false pass. A `compare` entry for an unmapped
+   column is a load error.
 3. `markdownTables[].plannedColumn` and `actualColumn` are an optional ISO
-   date (`YYYY-MM-DD`) pair. When both cells parse, the actual date must not
-   precede the planned date (DOC304). Both columns must be declared together
-   and must differ. Non-ISO or empty values are skipped deliberately: guessing
-   a date from free text would turn an unknown into a false ordering claim.
+   date (`YYYY-MM-DD`) pair. When both cells parse as real calendar dates, the
+   actual date must not precede the planned date (DOC304). Both columns must be
+   declared together and must differ. Non-ISO, impossible (`2026-02-30`) or
+   empty values are skipped deliberately: guessing a date from free text would
+   turn an unknown into a false ordering claim.
 4. The new fields are protected by the existing DOC202 exact-equality policy
    (`flag_removed_or_changed`). No inclusion solver is added.
 

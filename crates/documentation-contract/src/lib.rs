@@ -1041,6 +1041,26 @@ pub fn validate_contract(contract: &Contract) -> Result<(), ContractError> {
                             cmp.id, from, cmp.canonical.table, from, cmp.transcription.table, to
                         )));
                     }
+                    // Ranks are positions, so two different vocabularies make
+                    // the comparison meaningless (or a false pass). Require
+                    // the identical list on both sides.
+                    let canonical_rank =
+                        rank_of(&cmp.canonical.table, from).expect("checked above");
+                    let transcription_rank =
+                        rank_of(&cmp.transcription.table, to).expect("checked above");
+                    if canonical_rank != transcription_rank {
+                        return Err(ContractError::Invalid(format!(
+                            "tableComparison '{}' compare column '{}' uses 'at-least' but the stateRank vocabularies differ: '{}.{}' is {:?}, '{}.{}' is {:?}",
+                            cmp.id,
+                            from,
+                            cmp.canonical.table,
+                            from,
+                            canonical_rank,
+                            cmp.transcription.table,
+                            to,
+                            transcription_rank
+                        )));
+                    }
                 }
             }
         }

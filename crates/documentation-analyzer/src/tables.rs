@@ -569,10 +569,22 @@ fn parse_iso_date(value: &str) -> Option<(i32, u32, u32)> {
     let year: i32 = value[0..4].parse().ok()?;
     let month: u32 = value[5..7].parse().ok()?;
     let day: u32 = value[8..10].parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
         return None;
     }
     Some((year, month, day))
+}
+
+/// Days in a month for a real calendar date, so `2026-02-30` is rejected
+/// instead of ordered as if it existed.
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
 }
 
 /// Resolve a table id to its selected table, silently skipping configuration
@@ -1303,6 +1315,28 @@ fn compare_at_least(
         );
         return;
     };
+    // Ranks are positions. A different vocabulary (even with the same states
+    // in another order) would compare unrelated positions and could pass a
+    // weaker claim, so it fails closed here as well as at contract load.
+    if canonical_rank != transcription_rank {
+        push(
+            diagnostics,
+            "DOC302",
+            trans.doc.document_type.as_deref(),
+            &trans.doc.rel,
+            Some(line),
+            contract_ref,
+            format!(
+                "value mismatch ({}) for key '{key}' column '{from}': rank vocabularies differ (canonical [{}], transcription [{}])",
+                cmp.id,
+                canonical_rank.join(" < "),
+                transcription_rank.join(" < ")
+            ),
+            Some("identical stateRank on both sides".to_string()),
+            Some(transcription_value.to_string()),
+        );
+        return;
+    }
     let (Some(canonical_pos), Some(transcription_pos)) = (
         rank_of(canonical_rank, canonical_value),
         rank_of(transcription_rank, transcription_value),
@@ -2688,7 +2722,43 @@ mod tests {
                 "'{planned}' vs '{actual}' must be skipped"
             );
         }
-        assert!(parse_iso_date("2026-02-30").is_some());
+        assert!(parse_iso_date("2026-02-30").is_none());
+        assert!(parse_iso_date("2026-02-29").is_none());
+        assert!(parse_iso_date("2024-02-29").is_some());
         assert!(parse_iso_date("2026-13-01").is_none());
+        assert!(parse_iso_date("2026-04-31").is_none());
+    }
+
+    #[test]
+    fn at_least_never_passes_two_different_rank_vocabularies() {
+        // Contract validation rejects this at load, but a programmatically
+        // built contract can still reach the check. Ranks are positions:
+        // canonical A=0, transcription B=0 would otherwise be an equal rank
+        // and a false pass.
+        let c = base(serde_json::json!({
+            "markdownTables": [
+                {
+                    "id": "canon", "documentType": "req", "heading": "Requirement List",
+                    "keyColumn": "ID",
+                    "columns": { "Status": { "stateRank": ["A", "B"] } }
+                },
+                {
+                    "id": "trans", "documentType": "acceptance", "heading": "Acceptance Table",
+                    "keyColumn": "Requirement ID",
+                    "columns": { "Status": { "stateRank": ["B", "A"] } }
+                }
+            ],
+            "tableComparisons": [{
+                "id": "state",
+                "canonical": { "table": "canon" },
+                "transcription": { "table": "trans" },
+                "columns": { "Status": "Status" },
+                "compare": { "Status": "at-least" }
+            }]
+        }));
+        let docs = state_docs("A", "B");
+        let diags = run_c(&c, &docs);
+        assert_eq!(ids(&diags), vec!["DOC302"], "{diags:#?}");
+        assert!(diags[0].message.contains("rank vocabularies differ"));
     }
 }

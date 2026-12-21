@@ -154,7 +154,9 @@ A table column can declare an ordered vocabulary with
 then use `compare: { "<canonical column>": "at-least" }` so a transcription
 state must be at least as strong as the canonical state: `READ_COMPLETE` never
 satisfies a `VERIFIED` claim, while `VERIFIED` satisfies a `READ_COMPLETE`
-claim. The default stays `exact`. A table can also declare
+claim. Both sides of an `at-least` mapping must use the identical rank list;
+ranks are positions, so a different vocabulary is rejected rather than
+compared. The default stays `exact`. A table can also declare
 `plannedColumn`/`actualColumn` (ISO `YYYY-MM-DD`); when both cells parse, the
 actual date must not precede the planned date. Non-ISO values are skipped, not
 guessed. See ADR 0012.

@@ -399,6 +399,28 @@ fn rejects_at_least_without_state_rank_on_both_sides() {
 }
 
 #[test]
+fn rejects_at_least_with_different_rank_vocabularies() {
+    // Ranks are positions: ["A","B"] vs ["B","A"] would make canonical A and
+    // transcription B compare as the same rank, a false pass.
+    let contract = state_contract(
+        serde_json::json!({
+            "canonical": {"Status": {"stateRank": ["A", "B"]}},
+            "transcription": {"Status": {"stateRank": ["B", "A"]}}
+        }),
+        serde_json::json!({"Status": "at-least"}),
+    );
+    let err = validate_contract(&contract).unwrap_err().to_string();
+    assert!(err.contains("stateRank vocabularies differ"), "{err}");
+
+    // Identical lists remain accepted.
+    let same = state_contract(
+        serde_json::json!({"Status": {"stateRank": ["A", "B"]}}),
+        serde_json::json!({"Status": "at-least"}),
+    );
+    validate_contract(&same).unwrap();
+}
+
+#[test]
 fn rejects_compare_for_an_unmapped_column() {
     let contract = state_contract(
         serde_json::json!({"Status": {"stateRank": ["A", "B"]}}),
