@@ -297,6 +297,13 @@ pub struct MarkdownTable {
     /// Per-column value constraints, keyed by header name.
     #[serde(default)]
     pub columns: std::collections::BTreeMap<String, ColumnConstraint>,
+    /// Optional ISO-date column pair (`YYYY-MM-DD`). When both cells of a
+    /// row parse as dates, the actual date must not precede the planned date.
+    /// Both columns must be declared together.
+    #[serde(rename = "plannedColumn", default)]
+    pub planned_column: Option<String>,
+    #[serde(rename = "actualColumn", default)]
+    pub actual_column: Option<String>,
 }
 
 /// Value constraint for one table column. An empty cell is always reported
@@ -312,6 +319,25 @@ pub struct ColumnConstraint {
     pub allowed_values: Option<Vec<String>>,
     #[serde(default)]
     pub required: bool,
+    /// Ordered state names for this column, weakest first and strongest last
+    /// (e.g. `["DRAFT", "REVIEWED", "VERIFIED"]`). A state outside the list
+    /// is a DOC304. When `enum` is also configured every enum state must be
+    /// ranked. `tableComparisons[].compare: at-least` needs this on both
+    /// sides of the mapped column.
+    #[serde(rename = "stateRank", default)]
+    pub state_rank: Option<Vec<String>>,
+}
+
+/// Comparison mode for one mapped column. `Exact` is the original behaviour
+/// (values must be equal). `AtLeast` requires the transcription state's rank
+/// to be greater than or equal to the canonical state's rank: a weaker state
+/// can never satisfy a stronger claim.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CompareMode {
+    #[default]
+    Exact,
+    AtLeast,
 }
 
 /// One side of a table comparison, identified by a `markdownTables` id.
@@ -341,6 +367,11 @@ pub struct TableComparison {
     /// transcribe values.
     #[serde(rename = "requireValue", default)]
     pub require_value: bool,
+    /// Per-mapped-column comparison mode, keyed by canonical column name.
+    /// An absent entry means `exact`. `at-least` is only valid when both the
+    /// canonical and the transcription column declare `stateRank`.
+    #[serde(default)]
+    pub compare: std::collections::BTreeMap<String, CompareMode>,
 }
 
 /// One table/column address used by ID traceability.
@@ -868,6 +899,61 @@ pub fn validate_contract(contract: &Contract) -> Result<(), ContractError> {
                         }
                     }
                 }
+                if let Some(rank) = &constraint.state_rank {
+                    if rank.is_empty() {
+                        return Err(ContractError::Invalid(format!(
+                            "markdownTable '{}' column '{}' stateRank must not be empty",
+                            table.id, name
+                        )));
+                    }
+                    let mut unique = std::collections::HashSet::new();
+                    for state in rank {
+                        if state.trim().is_empty() {
+                            return Err(ContractError::Invalid(format!(
+                                "markdownTable '{}' column '{}' stateRank contains an empty state",
+                                table.id, name
+                            )));
+                        }
+                        if !unique.insert(state.as_str()) {
+                            return Err(ContractError::Invalid(format!(
+                                "markdownTable '{}' column '{}' stateRank repeats state '{}'",
+                                table.id, name, state
+                            )));
+                        }
+                    }
+                    if let Some(values) = &constraint.allowed_values {
+                        if let Some(unranked) = values.iter().find(|v| !unique.contains(v.as_str()))
+                        {
+                            return Err(ContractError::Invalid(format!(
+                                "markdownTable '{}' column '{}' enum state '{}' is not listed in stateRank",
+                                table.id, name, unranked
+                            )));
+                        }
+                    }
+                }
+            }
+            match (&table.planned_column, &table.actual_column) {
+                (None, None) => {}
+                (Some(planned), Some(actual)) => {
+                    if planned.trim().is_empty() || actual.trim().is_empty() {
+                        return Err(ContractError::Invalid(format!(
+                            "markdownTable '{}' plannedColumn/actualColumn must not be empty",
+                            table.id
+                        )));
+                    }
+                    if planned.trim() == actual.trim() {
+                        return Err(ContractError::Invalid(format!(
+                            "markdownTable '{}' plannedColumn and actualColumn must be different columns",
+                            table.id
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(ContractError::Invalid(format!(
+                        "markdownTable '{}' must declare plannedColumn and actualColumn together",
+                        table.id
+                    )));
+                }
             }
         }
     }
@@ -925,6 +1011,36 @@ pub fn validate_contract(contract: &Contract) -> Result<(), ContractError> {
                         "tableComparison '{}' columns contains an empty column name",
                         cmp.id
                     )));
+                }
+            }
+            for (from, mode) in &cmp.compare {
+                let Some(to) = cmp.columns.get(from) else {
+                    return Err(ContractError::Invalid(format!(
+                        "tableComparison '{}' compare column '{}' is not mapped in columns",
+                        cmp.id, from
+                    )));
+                };
+                if *mode == CompareMode::AtLeast {
+                    let rank_of = |table_id: &str, column: &str| {
+                        contract
+                            .markdown_tables
+                            .iter()
+                            .find(|t| t.id == table_id)
+                            .and_then(|t| {
+                                t.columns
+                                    .iter()
+                                    .find(|(name, _)| name.trim() == column.trim())
+                                    .and_then(|(_, c)| c.state_rank.as_ref())
+                            })
+                    };
+                    if rank_of(&cmp.canonical.table, from).is_none()
+                        || rank_of(&cmp.transcription.table, to).is_none()
+                    {
+                        return Err(ContractError::Invalid(format!(
+                            "tableComparison '{}' compare column '{}' uses 'at-least' but stateRank is not declared on both '{}.{}' and '{}.{}'",
+                            cmp.id, from, cmp.canonical.table, from, cmp.transcription.table, to
+                        )));
+                    }
                 }
             }
         }

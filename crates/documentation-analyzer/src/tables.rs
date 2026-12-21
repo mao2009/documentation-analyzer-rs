@@ -18,7 +18,9 @@
 //! An absent or empty contract section disables its pass entirely, so
 //! existing contracts behave exactly as before.
 
-use documentation_contract::{Contract, MarkdownTable, ReferenceMode, TableComparison};
+use documentation_contract::{
+    CompareMode, Contract, MarkdownTable, ReferenceMode, TableComparison,
+};
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -259,6 +261,29 @@ fn check_one_table(
             );
         }
     }
+    for name in [&cfg.planned_column, &cfg.actual_column]
+        .into_iter()
+        .flatten()
+    {
+        if column_index(header, name).is_none() {
+            push(
+                diagnostics,
+                "DOC304",
+                dt,
+                &doc.rel,
+                Some(table.line),
+                contract_ref,
+                format!(
+                    "markdown table ({}) at {}: configured date column '{}' is absent",
+                    cfg.id,
+                    location(table.line),
+                    name.trim()
+                ),
+                Some(name.trim().to_string()),
+                Some("absent".to_string()),
+            );
+        }
+    }
 
     let key_idx = cfg
         .key_column
@@ -428,6 +453,27 @@ fn check_one_table(
                     );
                 }
             }
+            if let Some(rank) = &constraint.state_rank {
+                if rank_of(rank, value).is_none() {
+                    push(
+                        diagnostics,
+                        "DOC304",
+                        dt,
+                        &doc.rel,
+                        Some(row.line),
+                        contract_ref,
+                        format!(
+                            "markdown table ({}) at {}: state '{value}' in column '{}' is not listed in stateRank [{}]",
+                            cfg.id,
+                            location(row.line),
+                            name.trim(),
+                            rank.join(" < ")
+                        ),
+                        Some(rank.join(", ")),
+                        Some(value.to_string()),
+                    );
+                }
+            }
         }
 
         // A required column with no per-column constraint still enforces a
@@ -461,6 +507,72 @@ fn check_one_table(
             }
         }
     }
+
+    // Planned-vs-actual dates: only ISO `YYYY-MM-DD` values are comparable.
+    // A non-ISO value (or an empty cell) is skipped on purpose: guessing a
+    // date from free text would turn an unknown into a false ordering claim.
+    if let (Some(planned), Some(actual)) = (&cfg.planned_column, &cfg.actual_column) {
+        if let (Some(pidx), Some(aidx)) =
+            (column_index(header, planned), column_index(header, actual))
+        {
+            for row in &table.rows {
+                let pv = row.cells.get(pidx).map(|c| c.trim()).unwrap_or("");
+                let av = row.cells.get(aidx).map(|c| c.trim()).unwrap_or("");
+                let (Some(pd), Some(ad)) = (parse_iso_date(pv), parse_iso_date(av)) else {
+                    continue;
+                };
+                if ad < pd {
+                    push(
+                        diagnostics,
+                        "DOC304",
+                        dt,
+                        &doc.rel,
+                        Some(row.line),
+                        contract_ref,
+                        format!(
+                            "markdown table ({}) at {}: actual date '{}' in column '{}' is before planned date '{}' in column '{}'",
+                            cfg.id,
+                            location(row.line),
+                            av,
+                            actual.trim(),
+                            pv,
+                            planned.trim()
+                        ),
+                        Some(format!("actual >= planned ({pv})")),
+                        Some(av.to_string()),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Position of `state` in an ordered rank list (strongest last).
+fn rank_of(rank: &[String], state: &str) -> Option<usize> {
+    rank.iter().position(|s| s == state)
+}
+
+/// Strict ISO calendar date `YYYY-MM-DD`. Anything else is not comparable
+/// and is skipped by the planned/actual check rather than guessed.
+fn parse_iso_date(value: &str) -> Option<(i32, u32, u32)> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    if !bytes
+        .iter()
+        .enumerate()
+        .all(|(i, b)| matches!(i, 4 | 7) || b.is_ascii_digit())
+    {
+        return None;
+    }
+    let year: i32 = value[0..4].parse().ok()?;
+    let month: u32 = value[5..7].parse().ok()?;
+    let day: u32 = value[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some((year, month, day))
 }
 
 /// Resolve a table id to its selected table, silently skipping configuration
@@ -952,7 +1064,7 @@ fn check_one_comparison(
 
     // Column mapping: canonical column -> transcription column. A mapping
     // that names a column absent from its table is a contract/table error.
-    let mut mapping: Vec<(String, usize, String, usize)> = Vec::new();
+    let mut mapping: Vec<(String, usize, String, usize, CompareMode)> = Vec::new();
     for (from, to) in &cmp.columns {
         let Some(from_idx) = column_index(&canon.table.header, from) else {
             push(
@@ -997,6 +1109,7 @@ fn check_one_comparison(
             from_idx,
             to.trim().to_string(),
             to_idx,
+            cmp.compare.get(from).copied().unwrap_or_default(),
         ));
     }
 
@@ -1020,7 +1133,7 @@ fn check_one_comparison(
     for (key, (line, cells)) in &canon_rows {
         match trans_rows.get(key) {
             Some((tline, tcells)) => {
-                for (from, from_idx, to, to_idx) in &mapping {
+                for (from, from_idx, to, to_idx, mode) in &mapping {
                     let cv = cells.get(*from_idx).map(|c| c.trim()).unwrap_or("");
                     let tv = tcells.get(*to_idx).map(|c| c.trim()).unwrap_or("");
                     if cv.is_empty() && tv.is_empty() {
@@ -1053,6 +1166,23 @@ fn check_one_comparison(
                             key,
                             from,
                             &detail,
+                        );
+                        continue;
+                    }
+                    if *mode == CompareMode::AtLeast {
+                        compare_at_least(
+                            contract,
+                            cmp,
+                            &contract_ref,
+                            &canon,
+                            &trans,
+                            *tline,
+                            key,
+                            from,
+                            to,
+                            cv,
+                            tv,
+                            diagnostics,
                         );
                         continue;
                     }
@@ -1112,6 +1242,108 @@ fn check_one_comparison(
                 );
             }
         }
+    }
+}
+
+/// State rank declared for a table column, matched with the same trimming as
+/// header lookup.
+fn table_state_rank<'a>(
+    contract: &'a Contract,
+    table_id: &str,
+    column: &str,
+) -> Option<&'a [String]> {
+    contract
+        .markdown_tables
+        .iter()
+        .find(|t| t.id == table_id)?
+        .columns
+        .iter()
+        .find(|(name, _)| name.trim() == column.trim())?
+        .1
+        .state_rank
+        .as_deref()
+}
+
+/// `compare: at-least` for one mapped column. The transcription may claim a
+/// state equal to or stronger than the canonical one, never weaker. An
+/// unranked state is reported, never silently compared: a missing rank must
+/// not look like a satisfied claim.
+#[allow(clippy::too_many_arguments)]
+fn compare_at_least(
+    contract: &Contract,
+    cmp: &TableComparison,
+    contract_ref: &str,
+    canon: &Selected<'_>,
+    trans: &Selected<'_>,
+    line: u32,
+    key: &str,
+    from: &str,
+    to: &str,
+    canonical_value: &str,
+    transcription_value: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let canonical_rank = table_state_rank(contract, &cmp.canonical.table, from);
+    let transcription_rank = table_state_rank(contract, &cmp.transcription.table, to);
+    let (Some(canonical_rank), Some(transcription_rank)) = (canonical_rank, transcription_rank)
+    else {
+        push(
+            diagnostics,
+            "DOC302",
+            trans.doc.document_type.as_deref(),
+            &trans.doc.rel,
+            Some(line),
+            contract_ref,
+            format!(
+                "value mismatch ({}) for key '{key}' column '{from}': 'at-least' needs stateRank on both sides",
+                cmp.id
+            ),
+            Some("stateRank on canonical and transcription columns".to_string()),
+            Some(transcription_value.to_string()),
+        );
+        return;
+    };
+    let (Some(canonical_pos), Some(transcription_pos)) = (
+        rank_of(canonical_rank, canonical_value),
+        rank_of(transcription_rank, transcription_value),
+    ) else {
+        push(
+            diagnostics,
+            "DOC302",
+            trans.doc.document_type.as_deref(),
+            &trans.doc.rel,
+            Some(line),
+            contract_ref,
+            format!(
+                "value mismatch ({}) for key '{key}' column '{from}': cannot compare unranked state (canonical '{canonical_value}', transcription '{transcription_value}')",
+                cmp.id
+            ),
+            Some(format!(
+                "states listed in stateRank [{}]",
+                canonical_rank.join(" < ")
+            )),
+            Some(transcription_value.to_string()),
+        );
+        return;
+    };
+    if transcription_pos < canonical_pos {
+        push(
+            diagnostics,
+            "DOC302",
+            trans.doc.document_type.as_deref(),
+            &trans.doc.rel,
+            Some(line),
+            contract_ref,
+            format!(
+                "value mismatch ({}) for key '{key}' column '{from}': transcription state '{transcription_value}' (rank {transcription_pos}) is weaker than canonical state '{canonical_value}' (rank {canonical_pos}) at {}:{line}",
+                cmp.id, canon.doc.rel
+            ),
+            Some(format!(
+                "at least '{canonical_value}' (canonical {}:{line} column {from})",
+                canon.doc.rel
+            )),
+            Some(transcription_value.to_string()),
+        );
     }
 }
 
@@ -2305,5 +2537,158 @@ mod tests {
             diags.iter().all(|d| d.path != "docs/other.md"),
             "{diags:#?}"
         );
+    }
+
+    // ---- Ordered state semantics (stateRank / compare: at-least) ----
+
+    const STATES: [&str; 3] = ["DRAFT", "READ_COMPLETE", "VERIFIED"];
+
+    fn state_config() -> Contract {
+        base(serde_json::json!({
+            "markdownTables": [
+                {
+                    "id": "canon", "documentType": "req", "heading": "Requirement List",
+                    "keyColumn": "ID",
+                    "columns": { "Status": { "stateRank": STATES } }
+                },
+                {
+                    "id": "trans", "documentType": "acceptance", "heading": "Acceptance Table",
+                    "keyColumn": "Requirement ID",
+                    "columns": { "Status": { "stateRank": STATES } }
+                }
+            ],
+            "tableComparisons": [{
+                "id": "state",
+                "canonical": { "table": "canon" },
+                "transcription": { "table": "trans" },
+                "columns": { "Status": "Status" },
+                "compare": { "Status": "at-least" },
+                "requireValue": true
+            }]
+        }))
+    }
+
+    fn state_docs(canonical: &str, transcription: &str) -> [AnalyzedDocument; 2] {
+        [
+            doc(
+                "docs/req.md",
+                "req",
+                &format!("# Requirements\n\n## Requirement List\n\n| ID | Status |\n|---|---|\n| FR-001 | {canonical} |\n"),
+            ),
+            doc(
+                "docs/acceptance.md",
+                "acceptance",
+                &format!("# Acceptance\n\n## Acceptance Table\n\n| Requirement ID | Status |\n|---|---|\n| FR-001 | {transcription} |\n"),
+            ),
+        ]
+    }
+
+    #[test]
+    fn at_least_rejects_a_weaker_transcription_state() {
+        // RED half: canonical is stronger than the transcription. Without the
+        // rank comparison this is only an inequality, so the specific
+        // "weaker" diagnostic proves the ordered check ran.
+        let docs = state_docs("VERIFIED", "READ_COMPLETE");
+        let diags = run_c(&state_config(), &docs);
+        assert_eq!(ids(&diags), vec!["DOC302"], "{diags:#?}");
+        assert!(diags[0].message.contains("is weaker than canonical"));
+    }
+
+    #[test]
+    fn at_least_accepts_equal_and_stronger_transcription_states() {
+        // GREEN half: exact comparison would reject the stronger state, so a
+        // pass here is only possible when the rank ordering is honoured.
+        for (canonical, transcription) in [("READ_COMPLETE", "VERIFIED"), ("VERIFIED", "VERIFIED")]
+        {
+            let docs = state_docs(canonical, transcription);
+            let diags = run_c(&state_config(), &docs);
+            assert!(
+                diags.is_empty(),
+                "{canonical} -> {transcription} must pass: {diags:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn at_least_reports_an_unranked_state_instead_of_comparing_it() {
+        let docs = state_docs("VERIFIED", "UNKNOWN");
+        let diags = run_c(&state_config(), &docs);
+        assert_eq!(ids(&diags), vec!["DOC302"], "{diags:#?}");
+        assert!(diags[0].message.contains("cannot compare unranked state"));
+    }
+
+    #[test]
+    fn state_rank_rejects_an_unlisted_state_as_doc304() {
+        let c = configured(serde_json::json!({
+            "markdownTables": [{
+                "id": "reqs", "documentType": "req", "heading": "Requirement List",
+                "keyColumn": "ID",
+                "columns": { "Status": { "stateRank": STATES } }
+            }]
+        }));
+        let body = "# Requirements\n\n## Requirement List\n\n| ID | Status |\n|---|---|\n| FR-001 | UNKNOWN |\n";
+        let docs = [doc("docs/req.md", "req", body)];
+        let diags = run_a(&c, &docs);
+        assert_eq!(ids(&diags), vec!["DOC304"], "{diags:#?}");
+        assert!(diags[0].message.contains("is not listed in stateRank"));
+    }
+
+    // ---- Planned vs actual dates ----
+
+    fn date_config(planned: &str, actual: &str) -> Contract {
+        base(serde_json::json!({
+            "markdownTables": [{
+                "id": "dates", "documentType": "req", "heading": "Milestones",
+                "keyColumn": "Milestone",
+                "plannedColumn": planned,
+                "actualColumn": actual
+            }]
+        }))
+    }
+
+    fn date_doc(planned: &str, actual: &str) -> AnalyzedDocument {
+        doc(
+            "docs/req.md",
+            "req",
+            &format!("# Requirements\n\n## Milestones\n\n| Milestone | Planned | Actual |\n|---|---|---|\n| v0.1.0 | {planned} | {actual} |\n"),
+        )
+    }
+
+    #[test]
+    fn actual_before_planned_is_doc304() {
+        let docs = [date_doc("2026-12-21", "2026-12-20")];
+        let diags = run_a(&date_config("Planned", "Actual"), &docs);
+        assert_eq!(ids(&diags), vec!["DOC304"], "{diags:#?}");
+        assert!(diags[0].message.contains("is before planned date"));
+    }
+
+    #[test]
+    fn actual_on_or_after_planned_passes() {
+        for actual in ["2026-12-21", "2026-12-22"] {
+            let docs = [date_doc("2026-12-21", actual)];
+            assert!(
+                run_a(&date_config("Planned", "Actual"), &docs).is_empty(),
+                "{actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_iso_dates_are_skipped_not_guessed() {
+        // An explicit reason, not a silent guess: only ISO dates are ordered.
+        for (planned, actual) in [
+            ("TBD", "2026-12-20"),
+            ("2026-12-21", "soon"),
+            ("2026/12/21", "2026-12-20"),
+            ("", "2026-12-20"),
+        ] {
+            let docs = [date_doc(planned, actual)];
+            assert!(
+                run_a(&date_config("Planned", "Actual"), &docs).is_empty(),
+                "'{planned}' vs '{actual}' must be skipped"
+            );
+        }
+        assert!(parse_iso_date("2026-02-30").is_some());
+        assert!(parse_iso_date("2026-13-01").is_none());
     }
 }
